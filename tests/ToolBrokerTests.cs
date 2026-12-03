@@ -18,6 +18,12 @@ internal static class ToolBrokerTests
     [DllImport("kernel32.dll",SetLastError=true)]private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe,out uint id);
     private static void Assert(bool value,string reason){if(!value)throw new Exception(reason);}
     private static string Folder(string root,string label){string path=Path.Combine(root,"broker-"+label+"-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(path);return path;}
+    private static void WaitForSignal(char expected)
+    {
+        // Framework may write a UTF-8 preamble when it opens redirected stdin.
+        using(var reader=new StreamReader(Console.OpenStandardInput(),Encoding.UTF8,true))
+            Assert(reader.Read()==expected,"Broker client did not receive the expected fixture signal");
+    }
     private static async Task Exact(Stream stream,byte[] bytes,CancellationToken token){int offset=0;while(offset<bytes.Length){int count=await stream.ReadAsync(bytes,offset,bytes.Length-offset,token).ConfigureAwait(false);if(count==0)throw new EndOfStreamException();offset+=count;}}
     private static async Task<object> Request(ToolBrokerState state,string session,string operation,object arguments,string generation=null)
     {
@@ -33,8 +39,8 @@ internal static class ToolBrokerTests
         try{var state=Json.Read<ToolBrokerState>(File.ReadAllText(args[1]));string mode=args[2];
             if(mode=="invalid-generation"){bool refused=false;try{Request(state,null,"open",new{},"00000000000000000000000000000000").GetAwaiter().GetResult();}catch(InvalidOperationException){refused=true;}return refused?0:31;}
             if(mode=="steal"){bool refused=false;try{Request(state,args[3],"inventory",new{}).GetAwaiter().GetResult();}catch(InvalidOperationException){refused=true;}return refused?0:32;}
-            if(mode=="retain"){string held=Json.Str(Request(state,null,"open",new{}).GetAwaiter().GetResult());Console.WriteLine(held);Console.Out.Flush();Console.ReadLine();Request(state,held,"close",new{}).GetAwaiter().GetResult();return 0;}
-            if(mode=="gated"){Console.WriteLine("ready");Console.Out.Flush();Console.ReadLine();}
+            if(mode=="retain"){string held=Json.Str(Request(state,null,"open",new{}).GetAwaiter().GetResult());Console.WriteLine(held);Console.Out.Flush();WaitForSignal('R');Request(state,held,"close",new{}).GetAwaiter().GetResult();return 0;}
+            if(mode=="gated"){Console.WriteLine("ready");Console.Out.Flush();WaitForSignal('S');}
             int count=Int32.Parse(args[3]);var tasks=Enumerable.Range(0,count).Select(async ordinal=>{
                 string session=Json.Str(await Request(state,null,"open",new{}).ConfigureAwait(false));Exception failure=null;try{
                     var tools=await Request(state,session,"inventory",new{}).ConfigureAwait(false);Assert(RelayEngine.Rows(tools).Count()==1,"Broker inventory lost its one allowed tool");
@@ -58,6 +64,10 @@ internal static class ToolBrokerTests
             var start=new ProcessStartInfo(assembly,arguments);
 #endif
             start.UseShellExecute=false;start.CreateNoWindow=true;start.WindowStyle=ProcessWindowStyle.Hidden;start.RedirectStandardInput=true;start.RedirectStandardOutput=true;start.RedirectStandardError=true;Process=System.Diagnostics.Process.Start(start);
+        }
+        internal void Signal(byte signal)
+        {
+            var input=Process.StandardInput.BaseStream;input.WriteByte(signal);input.Flush();
         }
         internal void Completed(){Assert(Process.WaitForExit(25000),"Broker client did not finish");string error=Process.StandardError.ReadToEnd();Assert(Process.ExitCode==0,"Broker client failed: "+error);}
         public void Dispose(){try{Process.StandardInput.Close();if(!Process.WaitForExit(1000)){Process.Kill();Process.WaitForExit(3000);}}finally{Process.Dispose();}}
@@ -145,7 +155,7 @@ internal static class ToolBrokerTests
             using(var fixture=new Fixture(Folder(root,"requester-job"),1)){
                 using(var first=new Client(fixture.Descriptor,"gated")){
                     var ready=first.Process.StandardOutput.ReadLineAsync();Assert(ready.Wait(5000)&&ready.Result=="ready","Fixture requester did not reach its job gate");
-                    using(var job=new ProcessJob(first.Process)){first.Process.StandardInput.WriteLine("start");first.Process.StandardInput.Flush();first.Completed();}
+                    using(var job=new ProcessJob(first.Process)){first.Signal((byte)'S');first.Completed();}
                 }
                 Assert(!fixture.Native.Disposed,"Closing a requester job stopped the independent broker");using(var second=new Client(fixture.Descriptor,"parallel"))second.Completed();
                 Assert(fixture.Native.Calls==2&&!fixture.Native.Disposed,"Another caller lost its broker when an earlier caller ended");
@@ -161,7 +171,7 @@ internal static class ToolBrokerTests
                 using(var invalid=new Client(fixture.Descriptor,"invalid-generation"))invalid.Completed();
                 using(var owner=new Client(fixture.Descriptor,"retain")){
                     var line=owner.Process.StandardOutput.ReadLineAsync();Assert(line.Wait(5000)&&!String.IsNullOrEmpty(line.Result),"Fixture owner could not open a session");
-                    using(var thief=new Client(fixture.Descriptor,"steal",line.Result))thief.Completed();owner.Process.StandardInput.WriteLine("release");owner.Process.StandardInput.Flush();owner.Completed();
+                    using(var thief=new Client(fixture.Descriptor,"steal",line.Result))thief.Completed();owner.Signal((byte)'R');owner.Completed();
                 }
                 Assert(fixture.Native.Calls==0&&fixture.Native.Contexts==0,"Rejected caller reached native work");
             }

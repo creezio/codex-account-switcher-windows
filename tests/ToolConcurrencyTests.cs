@@ -101,7 +101,10 @@ internal static class ToolConcurrencyTests
             }
             Console.WriteLine("entered");Console.Out.Flush();
             if(fixture.Mode=="crash")Environment.Exit(23);
-            if(fixture.Mode=="hold")Assert(Console.ReadLine()=="release","Child fixture release was not received");
+            if(fixture.Mode=="hold"){
+                using(var input=new StreamReader(Console.OpenStandardInput(),Encoding.UTF8,true))
+                    Assert(input.Read()=='R',"Child fixture release was not received");
+            }
             if(fixture.Mode=="uncertain")throw new IOException("Fictional response lost after mutation");
             return Task.FromResult<object>(new{isError=false,structuredContent=new{receipt="receipt-once",content=Json.Get(arguments,"content")}});
         }
@@ -157,7 +160,13 @@ internal static class ToolConcurrencyTests
             Process=System.Diagnostics.Process.Start(start);
         }
         internal string Line(){var read=Process.StandardOutput.ReadLineAsync();Assert(read.Wait(8000),"Child fixture output timed out");return read.Result;}
-        internal void Release(){Process.StandardInput.WriteLine("release");Process.StandardInput.Flush();}
+        internal void Release()
+        {
+            // A raw signal avoids the BOM from Framework's redirected UTF-8 input.
+            var input=Process.StandardInput.BaseStream;
+            input.WriteByte((byte)'R');
+            input.Flush();
+        }
         internal string Result(){string line=Line();Assert(line!=null&&line.StartsWith("result:",StringComparison.Ordinal),"Child returned no verified call receipt: "+line);Assert(Process.WaitForExit(5000)&&Process.ExitCode==0,"Child fixture did not exit successfully");return line;}
         public void Dispose()
         {try{Process.StandardInput.Close();if(!Process.WaitForExit(1000)){Process.Kill();Process.WaitForExit(3000);}}finally{Process.Dispose();}}
@@ -241,7 +250,11 @@ internal static class ToolConcurrencyTests
             var fixture=new Fixture(Folder(root,"independent"),"normal",true);
             using(var first=new ChildProcess(fixture.Root,Guid.NewGuid().ToString("N"),"hold","a"))using(var second=new ChildProcess(fixture.Root,Guid.NewGuid().ToString("N"),"hold","b")){
                 Assert(first.Line()=="requesting"&&first.Line()=="entered","First native fixture did not enter");Assert(second.Line()=="requesting"&&second.Line()=="entered","Owner-wide serialization blocked an independent call");
-                first.Release();second.Release();Assert(first.Result().StartsWith("result:completed:")&&second.Result().StartsWith("result:completed:")&&fixture.ProviderCalls==2,"Independent writes were lost or duplicated");
+                first.Release();second.Release();
+                string firstResult=first.Result(),secondResult=second.Result();
+                int calls=fixture.ProviderCalls;
+                Assert(firstResult.StartsWith("result:completed:",StringComparison.Ordinal)&&secondResult.StartsWith("result:completed:",StringComparison.Ordinal)&&calls==2,
+                    "Independent writes were lost or duplicated: "+firstResult+", "+secondResult+", provider calls: "+calls);
             }
         });
         check("same write id across relay processes waits and returns one persisted receipt",()=>{
