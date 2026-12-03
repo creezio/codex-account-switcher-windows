@@ -50,8 +50,10 @@ internal static class ToolBrokerTests
         {
             string assembly=System.Reflection.Assembly.GetExecutingAssembly().Location,arguments="--tool-broker-fixture "+DesktopGoalProxy.QuoteArgument(descriptor)+" "+DesktopGoalProxy.QuoteArgument(mode)+" "+DesktopGoalProxy.QuoteArgument(value);
 #if NETCOREAPP
-            string runtime=Directory.GetParent(Directory.GetParent(Directory.GetParent(Path.GetDirectoryName(typeof(object).Assembly.Location)).FullName).FullName).FullName;
-            var start=new ProcessStartInfo(Path.Combine(runtime,"dotnet.exe"),DesktopGoalProxy.QuoteArgument(assembly)+" "+arguments);
+            string executable=Environment.ProcessPath;
+            if(String.Equals(Path.GetFileName(executable),"dotnet.exe",StringComparison.OrdinalIgnoreCase))
+                arguments=DesktopGoalProxy.QuoteArgument(assembly)+" "+arguments;
+            var start=new ProcessStartInfo(executable,arguments);
 #else
             var start=new ProcessStartInfo(assembly,arguments);
 #endif

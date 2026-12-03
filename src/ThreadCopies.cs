@@ -45,7 +45,8 @@ namespace Creezio.Switcher
         internal static string TextDigest(string role,string text){using(var hash=SHA256.Create())return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(role+"\n"+text))).Replace("-","");}
         internal const long MaxJournalBytes=4L*1024*1024*1024;
         internal const int MaxItemCharacters=256*1024*1024;
-        internal const int NativeLineBytes=256*1024*1024;
+        // Codex migration skips native output lines at or above the 16 MiB limit.
+        internal const int NativeLineBytes=16*1024*1024;
         internal static string WriteRollout(object value)
         {
 #if NETCOREAPP

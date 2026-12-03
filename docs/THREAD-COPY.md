@@ -84,7 +84,7 @@ Les partages du tunnel se configurent séparément dans **Ressources & accès**.
   message développeur n’est exclu de la comparaison.
 - Une copie dont le contenu diffère est conservée pour examen et signalée
   comme non vérifiée ; elle n’est pas ouverte automatiquement.
-- Limites actuelles : journal de 512 Mio et élément JSON de 32 Mio maximum.
+- La lecture accepte des journaux de 4 Gio et des éléments JSON de 256 Mio maximum.
   Cette limite JSON plus grande est réservée à la lecture des journaux d’import ;
   les réglages et requêtes du relais conservent leur limite habituelle.
   Le convertisseur Codex qualifié omet les lignes de 16 Mio ou plus. Dans
@@ -96,9 +96,10 @@ Les partages du tunnel se configurent séparément dans **Ressources & accès**.
   reste trop grande, l’import est refusé avant création de la conversation.
   Les messages paginés multimodaux dont l’affichage n’est pas pris en charge
   sont refusés avant création ; ils ne sont pas silencieusement amputés.
-  Les images locales, anciennes ou paginées, doivent encore exister. Les fichiers restent
-  référencés sur ce PC, sans transport ni réparation automatique de pièces
-  jointes. Des pièces jointes cloud peuvent rester inaccessibles à la cible.
+  Les fichiers d’image utilisés par le contexte du modèle doivent être
+  disponibles sur ce PC. Quand l’historique visible contient déjà une image
+  indisponible, la copie conserve et vérifie sa référence locale. Des pièces
+  jointes cloud peuvent rester inaccessibles à la cible.
 - Le journal d’opération est chiffré avec Windows DPAPI. L’instantané de
   préparation est supprimé à la fin. Un arrêt brutal peut laisser cet
   instantané dans `relay/thread-copies` ; il est remplacé lors d’une nouvelle
