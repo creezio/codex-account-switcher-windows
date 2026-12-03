@@ -66,6 +66,17 @@ namespace Creezio.Switcher
         public long ArchiveBytes {get;set;}
         public string ContractStatus {get;set;}
         public string ContractReason {get;set;}
+        public bool AdmissionRetryable {get;set;}
+        public int AttemptCount {get;set;}
+        public string[] AttemptedUtc {get;set;}
+        public string Phase {get;set;}
+        public bool? BusinessRequestMayHaveBeenSent {get;set;}
+        public bool? NativeRequestMayHaveBeenSent {get;set;}
+        public string FailureKind {get;set;}
+        public string FailureCode {get;set;}
+        public string FailureMethod {get;set;}
+        public string FailureCategory {get;set;}
+        public string FailureDiagnostic {get;set;}
     }
     internal sealed class TunnelOwner
     {
@@ -79,7 +90,7 @@ namespace Creezio.Switcher
         private readonly Action<RelaySession> verifySource;
         private readonly Func<TunnelOwner[]> listOwners;
         public ToolTunnel(RelayStore data,Func<string,TunnelOwner> resolver=null,Func<TunnelOwner,IToolTunnelConnection> connector=null,Action<RelaySession> verifier=null,Func<TunnelOwner[]> owners=null)
-        {store=data;resolveOwner=resolver??ResolveOwner;connect=connector??(o=>new ToolTunnelRpc(o.Executable,o.Home,o.Account,store));verifySource=verifier??VerifySource;listOwners=owners??ListOwners;}
+        {store=data;resolveOwner=resolver??ResolveOwner;connect=connector??(o=>ToolTunnelBroker.Connect(store,o));verifySource=verifier??VerifySource;listOwners=owners??ListOwners;}
         internal static bool AllowedServer(string name)
         {return !String.IsNullOrWhiteSpace(name)&&!new[]{"creezio-relay","codex_app","cua_repl","node_repl","code-review"}.Contains(name);}
         private TunnelOwner ResolveOwner(string id)
@@ -132,7 +143,7 @@ namespace Creezio.Switcher
             var obj=value as IDictionary<string,object>;
             if(obj!=null)return "{"+String.Join(",",obj.OrderBy(p=>p.Key,StringComparer.Ordinal).Select(p=>Json.Write(p.Key)+":"+Canonical(p.Value)))+"}";
             var rows=value as IEnumerable;if(rows!=null&&!(value is string))return "["+String.Join(",",rows.Cast<object>().Select(Canonical))+"]";
-            return Json.Write(value);
+            return ToolPayloadLimits.WriteCanonical(value);
         }
         internal static string Hash(object value)
         {using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(Canonical(value)))).Replace("-","").ToLowerInvariant();}
@@ -160,7 +171,7 @@ namespace Creezio.Switcher
             var oldAnnotations=Json.Obj(Json.Read<object>(Json.Write(saved.Annotations))).Where(p=>p.Key!="title"&&p.Key!="description").ToDictionary(p=>p.Key,p=>p.Value);
             var newAnnotations=Json.Obj(Json.Read<object>(Json.Write(live.Annotations))).Where(p=>p.Key!="title"&&p.Key!="description").ToDictionary(p=>p.Key,p=>p.Value);
             if(Canonical(oldAnnotations)!=Canonical(newAnnotations))return "annotations de risque modifiees";
-            return SchemaDifference(Json.Read<object>(Json.Write(saved.Schema)),Json.Read<object>(Json.Write(live.Schema)),"arguments",arguments==null?null:Json.Read<object>(Json.Write(arguments)),0);
+            return SchemaDifference(Json.Read<object>(Json.Write(saved.Schema)),Json.Read<object>(Json.Write(live.Schema)),"arguments",arguments==null?null:ToolPayloadLimits.ReadRequest<object>(ToolPayloadLimits.WriteRequest(arguments)),0);
         }
         private static string[] SchemaNames(object value)
         {var rows=value as IEnumerable;if(rows==null||value is string||value is IDictionary)return value==null?new string[0]:null;var names=rows.Cast<object>().Select(v=>v as string).ToArray();return names.Any(n=>n==null)||names.Distinct(StringComparer.Ordinal).Count()!=names.Length?null:names.OrderBy(n=>n,StringComparer.Ordinal).ToArray();}
@@ -340,24 +351,43 @@ namespace Creezio.Switcher
         }
         public object Describe(RelaySession session,string grantId,string server,string name)
         {return DescribeAsync(session,grantId,server,name,CancellationToken.None).GetAwaiter().GetResult();}
-        public async Task<object> DescribeAsync(RelaySession session,string grantId,string server,string name,CancellationToken token)
+        public async Task<object> DescribeAsync(RelaySession session,string grantId,string server,string name,CancellationToken token,bool refreshNative=false,int refreshWaitMs=0)
         {
+            if(refreshWaitMs<0||refreshWaitMs>60000||refreshWaitMs>0&&!refreshNative)throw new InvalidOperationException("refreshWaitMs exige refreshNative=true et une valeur entre0 et60000.");
+            object nativeRefresh=null;
             var g=Authorize(session,grantId);bool global=GlobalGrantId(g.Id);TunnelTool[] tools=g.Tools.ToArray();
+            if(refreshNative&&!global)throw new InvalidOperationException("L’actualisation native exige un accès global déjà autorisé. Aucun droit n’a été modifié.");
             if(global){
                 var owner=resolveOwner(g.Instance);CheckOwner(new TunnelOwner{Id=g.Instance,Account=g.Account,Home=g.Home},owner);
-                using(var connection=connect(owner))tools=(await connection.Inventory(token).ConfigureAwait(false)).Where(t=>AllowedServer(t.Server)).ToArray();
+                using(var connection=connect(owner)){
+                    CheckOwner(owner,resolveOwner(g.Instance));
+                    if(Authorize(session,grantId).Revision!=g.Revision)throw new InvalidOperationException("Le mode d'accès complet a changé avant l'inventaire.");
+                    token.ThrowIfCancellationRequested();
+                    if(refreshNative){
+                        var refreshed=connection as IToolTunnelRefreshConnection;
+                        if(refreshed==null)throw new InvalidOperationException("Ce transport ne prend pas en charge l’actualisation native explicite. Aucun autre moteur lancé.");
+                        if(refreshWaitMs>0){
+                            var waiting=connection as IToolTunnelWaitRefreshConnection;if(waiting==null)throw new InvalidOperationException("Ce transport ne prend pas en charge l’attente native bornée. Aucun autre moteur lancé.");
+                            Action verifyBinding=()=>{var current=Authorize(session,grantId);if(current.Revision!=g.Revision||current.Instance!=g.Instance||current.Account!=g.Account||!RelayStore.SamePath(current.Home,g.Home))throw new InvalidOperationException("Le partage ou son propriétaire a changé pendant l’attente native.");};
+                            tools=await waiting.RefreshInventory(token,refreshWaitMs,verifyBinding).ConfigureAwait(false);nativeRefresh=waiting.RefreshDiagnostics;
+                        }else tools=await refreshed.RefreshInventory(token).ConfigureAwait(false);
+                    }else tools=await connection.Inventory(token).ConfigureAwait(false);
+                    tools=tools.Where(t=>AllowedServer(t.Server)).ToArray();
+                }
                 CheckOwner(owner,resolveOwner(g.Instance));
                 if(Authorize(session,grantId).Revision!=g.Revision)throw new InvalidOperationException("Le mode d'accès complet a changé pendant l'inventaire.");
                 foreach(var t in tools)t.Signature=Signature(t);
-                if(server=="*"&&name=="*")return new{instance=g.Instance,instanceName=g.InstanceName,allResources=true,access="read-write",tools=tools};
+                if(server=="*"&&name=="*")return new{instance=g.Instance,instanceName=g.InstanceName,allResources=true,access="read-write",tools=tools,nativeRefresh=nativeRefresh};
             }
             var tool=tools.SingleOrDefault(t=>t.Server==server&&t.Name==name);if(tool==null)throw new InvalidOperationException("Cet outil n'est pas disponible dans ce partage.");
-            return new{instance=g.Instance,instanceName=global?g.InstanceName:CurrentName(g),resourceField=g.ResourceField,resourceValue=g.ResourceValue,resourceValues=g.ResourceValues,resourceLabels=g.ResourceLabels,allResources=global,limitation=Limitation(tool),fileTransfer="Declared Sites .tar.gz archives use the owner's authenticated upload, with full access required in the source chat. Other native file uploads are unavailable; credentials are returned once and redacted from storage.",tool=tool};
+            return new{instance=g.Instance,instanceName=global?g.InstanceName:CurrentName(g),resourceField=g.ResourceField,resourceValue=g.ResourceValue,resourceValues=g.ResourceValues,resourceLabels=g.ResourceLabels,allResources=global,limitation=Limitation(tool),fileTransfer="Declared Sites .tar.gz archives use the owner's authenticated upload, with full access required in the source chat. Other native file uploads are unavailable; credentials are returned once and redacted from storage.",tool=tool,nativeRefresh=nativeRefresh};
         }
         private string Record(string id){RelayStore.MessageId(id);return "tool-call-"+id+".dpapi";}
         private void Persist(TunnelCall call)
         {
-            call.Updated=DateTime.UtcNow.ToString("o");var result=call.Result;
+            DateTime now=DateTime.UtcNow,previous;
+            if(DateTime.TryParseExact(call.Updated,"o",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.RoundtripKind,out previous)&&now<=previous.ToUniversalTime())now=previous.ToUniversalTime().AddTicks(1);
+            call.Updated=now.ToString("o");var result=call.Result;
             if(result!=null){bool sensitive=false;var redacted=Redact(result,ref sensitive);call.SensitiveResult=sensitive;store.WriteRecord("tool-result-"+call.Id+".dpapi",new TunnelCall{Id=call.Id,Result=redacted});call.HasResult=true;}
             // The UI reads only small metadata records, never all private connector responses.
             call.Result=null;try{store.WriteRecord(Record(call.Id),call);}finally{call.Result=result;}
@@ -381,17 +411,79 @@ namespace Creezio.Switcher
         {verifySource(session);var c=store.ReadRecord<TunnelCall>(Record(id));SameCaller(c,session);Authorize(session,c.Grant);if(c.Result==null&&c.HasResult)c.Result=store.ReadRecord<TunnelCall>("tool-result-"+id+".dpapi").Result;return c;}
         public TunnelCall[] Recent()
         {return Directory.EnumerateFiles(store.Root,"tool-call-*.dpapi").OrderByDescending(File.GetLastWriteTimeUtc).Take(100).Select(p=>store.ReadRecord<TunnelCall>(Path.GetFileName(p))).ToArray();}
-        public async Task<TunnelCall> Invoke(RelaySession session,string id,string grantId,string server,string name,object args,CancellationToken token)
+        private static string FailureMetadata(string value)
+        {return value!=null&&System.Text.RegularExpressions.Regex.IsMatch(value,"^[A-Za-z0-9_.:/-]{1,120}$")?value:null;}
+        private static string LegacyPreflightCode(string error)
         {
-            RelayStore.MessageId(id);if(Encoding.UTF8.GetByteCount(Json.Write(args))>200000)throw new InvalidOperationException("Arguments limités à 200 Ko.");
+            if(error==null||error.Length>512)return null;
+            const string prefix="Le moteur d'outils a refusé l'opération : ";
+            foreach(string code in new[]{"rpc--32603","timeout"}){
+                string message="Le moteur Codex sans interface a refusé ou interrompu cette opération ("+code+"). Aucun renvoi automatique.";
+                if(String.Equals(error,message,StringComparison.Ordinal)||String.Equals(error,prefix+message,StringComparison.Ordinal))return code;
+            }return null;
+        }
+        private static bool PreflightMethod(string method)
+        {return String.IsNullOrEmpty(method)||new[]{"initialize","account/read","thread/start","app/installed","mcpServerStatus/list","config/mcpServer/reload"}.Contains(method);}
+        internal static string ResumeProof(TunnelCall call)
+        {
+            if(call==null||call.State!="blocked"||call.HasResult||call.Result!=null||call.SensitiveResult||call.AttemptCount<0||call.AttemptCount>=1000)return null;
+            if(call.BusinessRequestMayHaveBeenSent==false){
+                if(call.Phase!="inventory"||!new[]{"unknown","technical"}.Contains(call.FailureCategory)||!PreflightMethod(call.FailureMethod))return null;
+                return new[]{"engine-busy","tools-starting","tools-draining","startup","timeout","transport","rpc--32603"}.Contains(call.FailureCode)?"recorded-before-business-send":null;
+            }
+            // beta19 did not record send evidence. Its blocked state was set
+            // only while the business-send flag was false. Accept only the two
+            // exact, bounded native preflight errors and an untouched contract.
+            if(call.BusinessRequestMayHaveBeenSent!=null||call.NativeRequestMayHaveBeenSent!=null||!String.IsNullOrEmpty(call.Phase)||!String.IsNullOrEmpty(call.ContractStatus)||!String.IsNullOrEmpty(call.ContractReason)||call.AttemptCount!=0||(call.AttemptedUtc!=null&&call.AttemptedUtc.Length!=0)||!String.IsNullOrEmpty(call.FailureKind)||!String.IsNullOrEmpty(call.FailureCode)||!String.IsNullOrEmpty(call.FailureMethod)||!String.IsNullOrEmpty(call.FailureCategory)||!String.IsNullOrEmpty(call.FailureDiagnostic))return null;
+            return LegacyPreflightCode(call.Error)!=null?"legacy-preflight-error":null;
+        }
+        private static string[] Attempts(TunnelCall existing,string now)
+        {
+            var history=new List<string>();DateTime parsed;
+            var prior=existing.AttemptedUtc??new string[0];
+            foreach(string stamp in prior.Skip(Math.Max(0,prior.Length-8)))if(stamp!=null&&stamp.Length<=80&&DateTime.TryParseExact(stamp,"o",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.RoundtripKind,out parsed))history.Add(stamp);
+            if(history.Count==0&&existing.Id!=null&&existing.Created!=null&&existing.Created.Length<=80&&DateTime.TryParseExact(existing.Created,"o",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.RoundtripKind,out parsed))history.Add(existing.Created);
+            history.Add(now);return history.Skip(Math.Max(0,history.Count-8)).ToArray();
+        }
+        private static void CaptureFailure(TunnelCall call,Exception error)
+        {
+            call.FailureKind=FailureMetadata(error.GetType().Name);var native=error as HeadlessRpcException;
+            call.FailureCode=native==null?null:FailureMetadata(native.Code);call.FailureMethod=native==null?null:FailureMetadata(native.Method);call.FailureDiagnostic=native==null?null:FailureMetadata(native.Diagnostic);call.NativeRequestMayHaveBeenSent=native==null?(bool?)null:native.RequestMayHaveBeenSent;
+            call.FailureCategory=native!=null&&new[]{"approval","authentication","permission","identity","contract","interaction","technical"}.Contains(native.Category)?native.Category:"unknown";
+            if(error is TunnelInteractionException||error is HeadlessInteractionException)call.FailureCategory="interaction";
+            else if(error is RelayPermissionException||error is UnauthorizedAccessException||error is System.Security.SecurityException)call.FailureCategory="permission";
+            else if(native!=null&&new[]{"identity","server-identity","permanent-account","refresh-coordination","profile","executable"}.Contains(native.Code))call.FailureCategory="identity";
+            else if(native!=null&&native.Code=="interaction-required")call.FailureCategory="interaction";
+            if(call.FailureCode==null&&call.Phase=="inventory")call.FailureCode=LegacyPreflightCode(error.Message);
+        }
+        public Task<TunnelCall> Invoke(RelaySession session,string id,string grantId,string server,string name,object args,CancellationToken token)
+        {return InvokeCore(session,id,grantId,server,name,args,null,false,token);}
+        public Task<TunnelCall> Resume(RelaySession session,string id,string grantId,string server,string name,object args,string expectedUpdated,CancellationToken token)
+        {
+            Bound(expectedUpdated,80,"Révision attendue de l'appel");return InvokeCore(session,id,grantId,server,name,args,expectedUpdated,true,token);
+        }
+        private async Task<TunnelCall> InvokeCore(RelaySession session,string id,string grantId,string server,string name,object args,string expectedUpdated,bool resume,CancellationToken token)
+        {
+            RelayStore.MessageId(id);if(Encoding.UTF8.GetByteCount(ToolPayloadLimits.WriteRequest(args))>ToolPayloadLimits.ArgumentsBytes)throw new InvalidOperationException("Arguments limites a 8 Mio UTF-8.");
             var grant=Authorize(session,grantId);CheckResource(grant,args);
             bool global=GlobalGrantId(grant.Id);
             var chosen=grant.Tools.SingleOrDefault(t=>t.Server==server&&t.Name==name);if(!global&&chosen==null)throw new InvalidOperationException("Cet outil n'est pas partagé.");
-            string hash=Hash(Json.Read<object>(Json.Write(new{grantId,server,name,args})));
-            using(store.Lease("tool-call-"+id)){
+            string hash=Hash(ToolPayloadLimits.ReadRequest<object>(ToolPayloadLimits.WriteRequest(new{grantId,server,name,args})));
+            using(await store.LeaseAsync("tool-call-"+id,token).ConfigureAwait(false)){
+                if(Authorize(session,grantId).Revision!=grant.Revision)throw new InvalidOperationException("Le partage a changé pendant l'attente de cette opération. Aucun nouvel envoi effectué.");
                 var existing=store.ReadRecord<TunnelCall>(Record(id));
-                if(existing.Id!=null){SameCaller(existing,session);if(existing.Fingerprint!=hash)throw new InvalidOperationException("Cet identifiant a déjà été utilisé avec d'autres arguments.");if(global&&(existing.Grant!=grant.Id||existing.Revision!=grant.Revision))throw new InvalidOperationException("Le mode global ou le compte propriétaire a changé depuis cet appel. Aucun renvoi effectué.");return existing;}
-                var call=new TunnelCall{Id=id,Grant=grant.Id,GrantName=grant.Name,Instance=grant.Instance,Revision=grant.Revision,SourceThread=session.Thread,SourceHome=session.Home,SourceAccount=session.Account,Fingerprint=hash,Tool=server+"/"+name,State="preparing",Created=DateTime.UtcNow.ToString("o")};Persist(call);
+                if(existing.Id!=null){
+                    SameCaller(existing,session);if(existing.Fingerprint!=hash)throw new InvalidOperationException("Cet identifiant a déjà été utilisé avec d'autres arguments.");
+                    if(resume){
+                        if(existing.Grant!=grant.Id||existing.Revision!=grant.Revision||existing.Tool!=server+"/"+name||existing.Instance!=grant.Instance)throw new InvalidOperationException("Le partage, sa révision ou l'outil a changé depuis cet appel. Aucune reprise effectuée.");
+                        if(!String.Equals(existing.Updated,expectedUpdated,StringComparison.Ordinal))throw new InvalidOperationException("L'appel a changé depuis sa lecture. Relisez son état avant de demander sa reprise.");
+                        if(ResumeProof(existing)==null)throw new InvalidOperationException("Cet appel ne dispose pas d'une preuve admissible de blocage avant l'envoi métier. Aucune reprise effectuée.");
+                    }else{
+                        if(global&&(existing.Grant!=grant.Id||existing.Revision!=grant.Revision))throw new InvalidOperationException("Le mode global ou le compte propriétaire a changé depuis cet appel. Aucun renvoi effectué.");if(existing.State!="blocked"||!existing.AdmissionRetryable)return existing;
+                    }
+                }else if(resume)throw new InvalidOperationException("Cet appel n'existe pas. Une reprise ne crée jamais une nouvelle opération.");
+                string attempted=DateTime.UtcNow.ToString("o");
+                var call=new TunnelCall{Id=id,Grant=grant.Id,GrantName=grant.Name,Instance=grant.Instance,Revision=grant.Revision,SourceThread=existing.Id==null?session.Thread:existing.SourceThread,SourceHome=existing.Id==null?session.Home:existing.SourceHome,SourceAccount=existing.Id==null?session.Account:existing.SourceAccount,Fingerprint=hash,Tool=server+"/"+name,State="preparing",Created=existing.Id==null?attempted:existing.Created,Updated=existing.Updated,AttemptCount=existing.Id==null?1:Math.Min(1000,Math.Min(1000,Math.Max(1,existing.AttemptCount))+1),AttemptedUtc=Attempts(existing,attempted),Phase="validation",BusinessRequestMayHaveBeenSent=false};Persist(call);
                 bool sent=false;SitesArchive archive=null;
                 try{
                     if(!global){
@@ -400,10 +492,12 @@ namespace Creezio.Switcher
                         else {CheckSitesTransport(chosen,args);CheckTransport(chosen.Schema,args);}
                     }
                     var pinned=new TunnelOwner{Id=grant.Instance,Home=grant.Home,Account=grant.Account};var owner=resolveOwner(grant.Instance);CheckOwner(pinned,owner);
-                    // Serializes direct calls to one account, including calls from different chats/processes.
-                    using(store.Lease("tool-owner-"+Hash(owner.Account).Substring(0,32)))
+                    // The broker multiplexes independent calls. The durable
+                    // per-id lease above is the only operation-wide exclusion.
+                    call.Phase="inventory";Persist(call);
                     using(var connection=connect(owner)){
                         var inventory=await connection.Inventory(token).ConfigureAwait(false);var live=inventory.SingleOrDefault(t=>t.Server==server&&t.Name==name);
+                        call.Phase="validation";
                         if(global){
                             if(live==null||!AllowedServer(live.Server)||live.Schema==null)throw new InvalidOperationException("Cet outil n'est pas disponible dans l'inventaire natif du propriétaire.");
                             // An explicit global policy authorizes the current
@@ -423,7 +517,7 @@ namespace Creezio.Switcher
                         var fileConnection=connection as IToolTunnelArchiveConnection;
                         if(archive!=null&&fileConnection==null)throw new InvalidOperationException("Ce moteur ne prend pas en charge le transfert natif d’archive Sites. Aucun appel envoyé.");
                         if(archive!=null){call.ArchiveHash=archive.Hash;call.ArchiveBytes=archive.Bytes;}
-                        CheckOwner(pinned,resolveOwner(owner.Id));token.ThrowIfCancellationRequested();call.State="executing";Persist(call);sent=true;
+                        CheckOwner(pinned,resolveOwner(owner.Id));token.ThrowIfCancellationRequested();call.State="executing";call.Phase="provider";call.BusinessRequestMayHaveBeenSent=true;Persist(call);sent=true;
                         Action validateBeforeSave=delegate{
                             var latest=Authorize(session,grantId);if(latest.Revision!=grant.Revision)throw new InvalidOperationException("Le partage a été modifié ou révoqué pendant le transfert. Aucune sauvegarde envoyée.");
                             CheckOwner(pinned,resolveOwner(owner.Id));
@@ -431,15 +525,15 @@ namespace Creezio.Switcher
                         };
                         var result=archive==null?await connection.Invoke(server,name,args,token).ConfigureAwait(false):await fileConnection.InvokeArchive(server,name,args,validateBeforeSave,token).ConfigureAwait(false);CheckOwner(pinned,resolveOwner(owner.Id));
                         if(Encoding.UTF8.GetByteCount(Json.Write(result))>3000000)throw new IOException("Résultat trop volumineux ; vérifier l'opération chez le propriétaire.");
-                        call.Result=result;call.State=Object.Equals(Json.Get(result,"isError"),true)||Json.Get(Json.Get(result,"structuredContent"),"error")!=null?"tool_error":"completed";Persist(call);
+                        call.Result=result;call.State=Object.Equals(Json.Get(result,"isError"),true)||Json.Get(Json.Get(result,"structuredContent"),"error")!=null?"tool_error":"completed";call.Phase="finished";Persist(call);
                     }
-                }catch(Exception e){call.State=sent?"uncertain":"blocked";call.Error=e is TunnelInteractionException?e.Message:sent?"La réponse n'a pas pu être confirmée. Vérifiez la ressource avant toute nouvelle opération. Aucun nouvel envoi automatique. "+(e is InvalidOperationException||e is IOException?e.Message:e.GetType().Name):Program.SafeError(e);Persist(call);}
+                }catch(Exception e){call.State=sent?"uncertain":"blocked";CaptureFailure(call,e);var admission=e as HeadlessRpcException;call.AdmissionRetryable=!sent&&admission!=null&&!admission.RequestMayHaveBeenSent&&(admission.Code=="engine-busy"||admission.Code=="tools-starting"||admission.Code=="tools-draining");call.Error=e is TunnelInteractionException?e.Message:sent?"La réponse n'a pas pu être confirmée. Vérifiez la ressource avant toute nouvelle opération. Aucun nouvel envoi automatique. "+(e is InvalidOperationException||e is IOException?e.Message:e.GetType().Name):Program.SafeError(e);Persist(call);}
                 finally{if(archive!=null)archive.Dispose();}
                 return call;
             }
         }
         public static object Summary(TunnelCall c)
-        {return new{id=c.Id,grant=c.Grant,name=c.GrantName,tool=c.Tool,state=c.State,error=c.Error,created=c.Created,updated=c.Updated,resultAvailable=c.HasResult||c.Result!=null,sensitiveResult=c.SensitiveResult,archiveHash=c.ArchiveHash,archiveBytes=c.ArchiveBytes,contractStatus=c.ContractStatus,contractReason=c.ContractReason,note=c.State=="executing"||c.State=="uncertain"?"Do not repeat this operation. Inspect the provider resource; an interrupted process may have completed it.":c.SensitiveResult?"Sensitive values are returned only with the first response and are redacted from storage. Never display or persist credentials.":null};}
+        {return new{id=c.Id,grant=c.Grant,name=c.GrantName,tool=c.Tool,state=c.State,error=c.Error,admissionRetryable=c.AdmissionRetryable,resumeEligible=ResumeProof(c)!=null,resumeProof=ResumeProof(c),attemptCount=c.AttemptCount,attemptedUtc=c.AttemptedUtc,phase=c.Phase,businessRequestMayHaveBeenSent=c.BusinessRequestMayHaveBeenSent,nativeRequestMayHaveBeenSent=c.NativeRequestMayHaveBeenSent,failureKind=c.FailureKind,failureCode=c.FailureCode,failureMethod=c.FailureMethod,failureCategory=c.FailureCategory,failureDiagnostic=c.FailureDiagnostic,created=c.Created,updated=c.Updated,resultAvailable=c.HasResult||c.Result!=null,sensitiveResult=c.SensitiveResult,archiveHash=c.ArchiveHash,archiveBytes=c.ArchiveBytes,contractStatus=c.ContractStatus,contractReason=c.ContractReason,note=c.State=="executing"||c.State=="uncertain"?"Do not repeat this operation. Inspect the provider resource; an interrupted process may have completed it.":c.SensitiveResult?"Sensitive values are returned only with the first response and are redacted from storage. Never display or persist credentials.":null};}
         public static object Reply(TunnelCall c)
         {return c.SensitiveResult&&c.Result!=null?(object)new{call=Summary(c),ephemeralResult=c.Result}:Summary(c);}
         public object Result(RelaySession session,string id,int offset,int length)

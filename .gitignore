@@ -12,3 +12,6 @@ auth.json
 bin/
 obj/
 node_modules/
+
+# Separate private checkout used for the Switcher Live site.
+/sites/switcher-live/

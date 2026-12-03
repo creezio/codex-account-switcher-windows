@@ -65,7 +65,7 @@ namespace Creezio.Switcher
                 var manifest=Json.Read<object>(SafeFiles.ReadText(Path.Combine(plugin,".codex-plugin","plugin.json")));
                 var connection=Json.Read<object>(SafeFiles.ReadText(Path.Combine(plugin,"connection.json")));
                 var mcp=Json.Get(Json.Get(Json.Read<object>(SafeFiles.ReadText(Path.Combine(plugin,".mcp.json"))),"mcpServers"),Name);
-                string stable=Path.Combine(Path.GetDirectoryName(root),"integrations",HomeKey(home),"bootstrap","CreezioRelay.exe");return Json.Str(Json.Get(manifest,"version"))==version&&Json.Str(Json.Get(connection,"Executable"))==exe&&RelayStore.SamePath(Json.Str(Json.Get(connection,"Home")),home)&&RelayStore.SamePath(Json.Str(Json.Get(connection,"Root")),root)&&Json.Str(Json.Get(mcp,"command"))==stable&&RelayEngine.Rows(Json.Get(mcp,"args")).Select(Json.Str).SequenceEqual(new[]{"--relay-mcp-bootstrap",root,home});
+                string stable=RelayMcpBootstrap.BootstrapExecutable(root,home);return Json.Str(Json.Get(manifest,"version"))==version&&Json.Str(Json.Get(connection,"Executable"))==exe&&RelayStore.SamePath(Json.Str(Json.Get(connection,"Home")),home)&&RelayStore.SamePath(Json.Str(Json.Get(connection,"Root")),root)&&Json.Str(Json.Get(mcp,"command"))==stable&&RelayEngine.Rows(Json.Get(mcp,"args")).Select(Json.Str).SequenceEqual(new[]{"--relay-mcp-bootstrap",root,home});
             }catch(IOException){return false;}catch(ArgumentException){return false;}catch(InvalidOperationException){return false;}
         }
         public static async Task<RelayIntegrationState> Install(RelayStore store,string home,string codex,bool explicitInstall,CancellationToken token)

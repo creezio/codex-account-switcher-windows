@@ -134,7 +134,7 @@ namespace Creezio.Switcher.Desktop
                 var source = (HwndSource)PresentationSource.FromVisual(this);
                 source.AddHook((IntPtr h, int m, IntPtr w, IntPtr l, ref bool handled) => { if ((uint)m == SingleWindow.ActivateMessage) { ShowInTaskbar=true;Opacity=1;Show(); WindowState = WindowState.Normal; Activate(); handled = true; } return IntPtr.Zero; });
             };
-            refreshTimer.Tick += async delegate { await RefreshCurrent(); };
+            refreshTimer.Tick += async delegate { await Task.WhenAll(RefreshCurrent(),context.RestoreToolsBroker()); };
             usageTimer.Tick += async delegate { await Supervise(); };
             watchAlertsTimer.Tick += async delegate { await RefreshChatWatchAlerts(); };
             nativeHealthTimer.Tick += async delegate { await RefreshNativeHealth(); };

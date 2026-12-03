@@ -21,6 +21,39 @@ namespace Creezio.Switcher
             }
         }
         public static void PrivateDirectory(string path)
+        {PrivateDirectory(path,ReadDirectoryAccess,WriteDirectoryAccess);}
+        private static DirectorySecurity ReadDirectoryAccess(string path)
+        {
+#if NETCOREAPP
+            return new DirectoryInfo(path).GetAccessControl(AccessControlSections.Access);
+#else
+            return Directory.GetAccessControl(path,AccessControlSections.Access);
+#endif
+        }
+        private static void WriteDirectoryAccess(string path,DirectorySecurity security)
+        {
+#if NETCOREAPP
+            new DirectoryInfo(path).SetAccessControl(security);
+#else
+            Directory.SetAccessControl(path,security);
+#endif
+        }
+        private static string[] AccessRules(DirectorySecurity security)
+        {
+            var rules=security.GetAccessRules(true,true,typeof(SecurityIdentifier));var values=new string[rules.Count];
+            for(int at=0;at<rules.Count;at++){
+                var rule=rules[at] as FileSystemAccessRule;if(rule==null)return null;
+                values[at]=rule.IdentityReference.Value+"|"+((int)rule.FileSystemRights).ToString(System.Globalization.CultureInfo.InvariantCulture)+"|"+((int)rule.InheritanceFlags).ToString(System.Globalization.CultureInfo.InvariantCulture)+"|"+((int)rule.PropagationFlags).ToString(System.Globalization.CultureInfo.InvariantCulture)+"|"+((int)rule.AccessControlType).ToString(System.Globalization.CultureInfo.InvariantCulture)+"|"+(rule.IsInherited?"1":"0");
+            }
+            Array.Sort(values,StringComparer.Ordinal);return values;
+        }
+        internal static bool SamePrivateDirectoryAccess(DirectorySecurity current,DirectorySecurity expected)
+        {
+            if(current==null||expected==null||!current.AreAccessRulesProtected||!current.AreAccessRulesCanonical||!expected.AreAccessRulesProtected||!expected.AreAccessRulesCanonical)return false;
+            var actual=AccessRules(current);var desired=AccessRules(expected);if(actual==null||desired==null||actual.Length!=desired.Length)return false;
+            for(int at=0;at<actual.Length;at++)if(!String.Equals(actual[at],desired[at],StringComparison.Ordinal))return false;return true;
+        }
+        internal static void PrivateDirectory(string path,Func<string,DirectorySecurity> readAccess,Action<string,DirectorySecurity> writeAccess)
         {
             RejectLinks(path);
             Directory.CreateDirectory(path);
@@ -28,11 +61,13 @@ namespace Creezio.Switcher
             security.SetAccessRuleProtection(true, false);
             security.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
             security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-#if NETCOREAPP
-            new DirectoryInfo(path).SetAccessControl(security);
-#else
-            Directory.SetAccessControl(path, security);
-#endif
+            // Read on every call: a cached success would miss later ACL changes.
+            // Only an exact, protected, canonical access policy skips the write.
+            // Owner, group and audit policy retain their previous behavior.
+            bool same=false;
+            try{same=SamePrivateDirectoryAccess(readAccess(path),security);}
+            catch(IOException){}catch(UnauthorizedAccessException){}catch(System.Security.SecurityException){}catch(System.ComponentModel.Win32Exception){}catch(InvalidOperationException){}catch(ArgumentException){}
+            if(!same)writeAccess(path,security);
         }
         public static void AtomicWrite(string path, byte[] data)
         {

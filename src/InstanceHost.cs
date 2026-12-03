@@ -104,7 +104,13 @@ namespace Creezio.Switcher
                 // Directory ACLs are prepared by the unpackaged switcher, never modified in MSIX context.
                 SafeFiles.RejectLinks(InstancePaths.Home(request.Root,request.InstanceId));
                 SafeFiles.RejectLinks(InstancePaths.UserData(request.Root,request.InstanceId));
-                stage="acquire-instance";lease=new InstanceLease(folder);
+                stage="acquire-instance";
+                // A repeated Windows activation must never overwrite the live host's
+                // diagnostic (or cause the caller to mistake a running launch for a failure).
+                try{lease=new InstanceLease(folder);}
+                catch(InstanceBusyException){return 1;}
+                var latest=Json.Read<InstanceLaunch>(SafeFiles.ReadText(requestPath));
+                if(latest==null||latest.LaunchId!=request.LaunchId)return 1;
                 stage="recover-temporaries";AtomicFiles.RecoverLegacyInstance(folder);
                 using(var self=Process.GetCurrentProcess()) state=new InstanceState {LaunchId=request.LaunchId,HostPid=self.Id,HostStartTicks=self.StartTime.ToUniversalTime().Ticks,Phase="starting",Running=true};
                 stage="write-state";Save(folder,state);
@@ -142,8 +148,9 @@ namespace Creezio.Switcher
                     Thread.Sleep(500);
                 }
                 if(!wasReady&&!closeRequested&&state.Phase!="error") {var failed=InstanceStartup.DesktopExit(request.LaunchId,child.ExitCode);state.Phase="error";state.Message=failed.Message;Report(folder,failed);}
-                if(state.Phase!="error") {state.Phase="stopped";state.Message=null;}
-                return state.Phase=="error"?1:0;
+                if(wasReady&&!closeRequested&&state.Phase!="error"&&child.ExitCode!=0){var failed=InstanceStartup.UnexpectedExit(request.LaunchId,child.ExitCode);state.Phase="crashed";state.Message=failed.Message;Report(folder,failed);}
+                if(state.Phase!="error"&&state.Phase!="crashed") {state.Phase="stopped";state.Message=null;}
+                return state.Phase=="error"||state.Phase=="crashed"?1:0;
             } catch(Exception error) {
                 var failed=InstanceStartup.Failure(request==null?null:request.LaunchId,stage,error);
                 if(state!=null) {state.Phase="error";state.Message=failed.Message;}

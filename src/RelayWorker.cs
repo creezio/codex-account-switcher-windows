@@ -25,7 +25,7 @@ namespace Creezio.Switcher
     {
         // Portal missions require the per-instance grant to be revalidated
         // immediately before sending into a native conversation.
-        internal const string Version="0.29.0-beta.11";
+        internal const string Version="0.29.0-beta.22";
         public static RelayWorkerState Status(RelayStore store){var state=store.ReadRecord<RelayWorkerState>("worker.dpapi");state.Paused=Paused(store);return state;}
         public static bool Running(RelayStore store){var s=Status(store);return DesktopRuntime.SameProcess(s.Pid,s.Started);}
         public static bool Paused(RelayStore store){return store.ReadRecord<RelayWorkerState>("worker-stop.dpapi").Paused;}
@@ -94,9 +94,10 @@ namespace Creezio.Switcher
             var store=new RelayStore(root);if(Paused(store))return 0;FileStream lease;try{lease=store.Lease("worker");}catch(IOException){return 0;}
             using(lease)using(var quit=new CancellationTokenSource())using(var process=Process.GetCurrentProcess()){
                 DateTime start=DateTime.UtcNow;var state=new RelayWorkerState{Pid=process.Id,Started=process.StartTime.ToUniversalTime().Ticks,Version=Version,ExecutionVersion=CloudJobWorker.ExecutionVersion,CloudJobSchemaVersion=CloudJobWorker.SchemaVersion};
+                int pumpingTools=0;Action tools=delegate{if(Interlocked.Exchange(ref pumpingTools,1)!=0)return;try{if(!quit.IsCancellationRequested)ToolTunnelBroker.PumpStarts(store);}catch(Exception error){state.Error=Program.SafeError(error);}finally{Volatile.Write(ref pumpingTools,0);}};
                 Action heartbeat=delegate{try{state.Updated=DateTime.UtcNow.ToString("o");store.WriteRecord("worker.dpapi",state);DateTime stop;if(DateTime.TryParse(store.ReadRecord<RelayWorkerState>("worker-stop.dpapi").Updated,out stop)&&stop.ToUniversalTime()>start)quit.Cancel();}catch(IOException){}};
                 heartbeat();
-                using(var timer=new System.Threading.Timer(o=>heartbeat(),null,2000,2000)){
+                using(var timer=new System.Threading.Timer(o=>{heartbeat();tools();},null,2000,2000)){
                     try{Loop(store,state,quit.Token).GetAwaiter().GetResult();}catch(OperationCanceledException){}catch(Exception e){state.Error=Program.SafeError(e);}
                 }
                 state.Pid=0;state.Updated=DateTime.UtcNow.ToString("o");store.WriteRecord("worker.dpapi",state);return 0;

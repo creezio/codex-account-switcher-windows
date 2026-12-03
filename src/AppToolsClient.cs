@@ -66,7 +66,7 @@ namespace Creezio.Switcher
                     bytes=new byte[size];await ReadExact(bytes,deadline.Token);
                     var reply=Json.Read<object>(Encoding.UTF8.GetString(bytes));
                     if(Convert.ToString(Json.Get(reply,"id"))!=id.ToString())throw new IOException("Unexpected desktop response.");
-                    if(Json.Get(reply,"error")!=null)throw new InvalidOperationException("Codex a refusé la demande de relais. Vérifiez le canal et sa conversation.");
+                    if(Json.Get(reply,"error")!=null){string code=Json.Str(Json.Get(Json.Get(reply,"error"),"code"));if(!System.Text.RegularExpressions.Regex.IsMatch(code,@"\A-?[0-9]{1,8}\z"))code="unknown";throw new InvalidOperationException("Codex a refusé la demande de relais ("+code+"). Vérifiez le canal et sa conversation.");}
                     return Json.Get(reply,"result");
                 }
             }

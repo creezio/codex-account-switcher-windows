@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -7,8 +8,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using Creezio.Switcher;
 
-// The proxy is exercised through its actual envelope/multiplex/CAS core only.
-// No native process, account, pipe, model, or real launch is opened by this suite.
+// The metadata proxy uses fictional data. Auxiliary stdio is also exercised with
+// a tiny generated executable; no account, model, or real Codex launch is opened.
 internal static class DesktopGoalProxyTests
 {
     private static void Assert(bool value,string text){if(!value)throw new Exception(text);}
@@ -152,6 +153,54 @@ internal static class DesktopGoalProxyTests
             foreach(string bad in new[]{sandbox,Path.Combine(root,"instances",instance,"other-home"),Path.Combine(root,"other",instance,"codex-home")})try{DesktopGoalProxy.ResolveLaunchPath(null,bad,new[]{"--version"});throw new Exception("Unconfined home accepted");}catch(InvalidOperationException){}
             foreach(var args in new[]{new[]{"app-server"},new[]{"-c","x=true","app-server"},new[]{"app-server","--listen=wss://fixture"}})try{DesktopGoalProxy.ResolveLaunchPath(null,home,args);throw new Exception("Server accepted inferred launch proof");}catch(InvalidOperationException){}
             Assert(DesktopGoalProxy.ResolveLaunchPath(path,home,new[]{"app-server"})==path,"Explicit server launch proof changed");
+        });
+        check("desktop startup policy probe passes through without creating a metadata session",()=>{
+            string instance=Guid.NewGuid().ToString("N"),root=Path.Combine(sandbox,"startup-probe"),home=InstancePaths.Home(root,instance),path=Path.Combine(InstancePaths.Folder(root,instance),"launch.json");
+            string client=Json.Write(new{name="codex_desktop",title="Codex Desktop",version="26.1023.6621"});
+            foreach(var args in new[]{
+                new[]{"app-server","--analytics-default-enabled","--print-startup-config","--startup-client-info",client},
+                new[]{"-c","features.prefer_mxc=true","app-server","--print-startup-config","--startup-client-info="+client},
+                new[]{"app-server","--print-startup-config","--startup-sign-out","--startup-client-info",client}}){
+                Assert(!DesktopGoalProxy.AppServer(args)&&DesktopGoalProxy.ResolveLaunchPath(null,home,args)==path,"Startup policy probe was treated as a persistent server");
+                var start=DesktopGoalProxy.StartInfo(Path.Combine(sandbox,"native.exe"),home,args,false);
+                Assert(!start.RedirectStandardOutput&&!start.RedirectStandardError&&start.Arguments.Contains(DesktopGoalProxy.QuoteArgument(args[args.Length-1])),"Startup policy output or arguments were rewritten");
+            }
+            foreach(var args in new[]{new[]{"app-server","--config","--print-startup-config"},new[]{"app-server","--startup-client-info","--print-startup-config"},new[]{"app-server","--listen=wss://fixture"}})
+                try{DesktopGoalProxy.ResolveLaunchPath(null,home,args);throw new Exception("An option value or persistent server was treated as a startup probe");}catch(InvalidOperationException){}
+        });
+        check("desktop auxiliary CLI preserves binary stdio and native exit code",()=>{
+            string folder=Path.Combine(sandbox,"proxy-stream-fixture");Directory.CreateDirectory(folder);
+            string source=Path.Combine(folder,"NativeStreamFixture.cs"),executable=Path.Combine(folder,"NativeStreamFixture.exe");
+            File.WriteAllText(source,@"using System;
+using System.IO;
+using System.Threading;
+internal static class NativeStreamFixture {
+    public static int Main(string[] args) {
+        var watchdog=new Thread(()=>{Thread.Sleep(5000);Environment.Exit(99);});watchdog.IsBackground=true;watchdog.Start();
+        if(args.Length!=3||args[0]!=""--probe""||args[1]!=""C:\\space here\\""||args[2]!=""a\""b"")return 41;
+        using(var input=new MemoryStream()) {
+            Console.OpenStandardInput().CopyTo(input);byte[] received=input.ToArray();if(received.Length!=257)return 42;
+            for(int i=0;i<received.Length;i++)if(received[i]!=(byte)i)return 43;
+        }
+        byte[] error=new byte[98321];for(int i=0;i<error.Length;i++)error[i]=(byte)(255-i);
+        Console.OpenStandardError().Write(error,0,error.Length);
+        byte[] output=new byte[131193];for(int i=0;i<output.Length;i++)output[i]=(byte)i;
+        Console.OpenStandardOutput().Write(output,0,output.Length);return 37;
+    }
+}",new UTF8Encoding(false));
+            string compiler=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),@"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
+            var build=new ProcessStartInfo(compiler,"/nologo /target:exe /out:"+DesktopGoalProxy.QuoteArgument(executable)+" "+DesktopGoalProxy.QuoteArgument(source)){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
+            using(var process=Process.Start(build)){
+                var stdout=process.StandardOutput.ReadToEndAsync();var stderr=process.StandardError.ReadToEndAsync();process.WaitForExit();Task.WaitAll(stdout,stderr);
+                Assert(process.ExitCode==0,"Could not compile the fictional stdio fixture: "+stdout.Result+stderr.Result);
+            }
+            byte[] sent=Enumerable.Range(0,257).Select(i=>(byte)i).ToArray();
+            using(var input=new MemoryStream(sent))using(var output=new MemoryStream())using(var error=new MemoryStream()){
+                int code=DesktopGoalProxy.RunAuxiliary(executable,sandbox,new[]{"--probe","C:\\space here\\","a\"b"},input,output,error);
+                Assert(code==37,"Auxiliary native exit code or stdin/argv was lost");
+                Assert(output.ToArray().SequenceEqual(Enumerable.Range(0,131193).Select(i=>(byte)i)),"Auxiliary stdout was truncated or reencoded");
+                Assert(error.ToArray().SequenceEqual(Enumerable.Range(0,98321).Select(i=>(byte)(255-i))),"Auxiliary stderr was truncated or reencoded");
+            }
         });
         check("desktop goal proxy disposing owner fails private calls without starting a replacement",()=>{
             using(var f=new Fixture(sandbox)){f.Ready();f.Respond=false;var pending=f.Mux.Private("thread/goal/get",Shape(new{threadId=f.Thread}),null,CancellationToken.None);f.Mux.Dispose();Reject(()=>pending.GetAwaiter().GetResult(),"unavailable");Assert(f.Methods().All(method=>method!="thread/start"&&method!="turn/start"),"Owner loss started replacement work");}

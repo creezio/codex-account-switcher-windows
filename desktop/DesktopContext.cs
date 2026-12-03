@@ -11,6 +11,12 @@ namespace Creezio.Switcher.Desktop
         internal readonly string Root;
         internal readonly RelayStore Store;
         internal readonly bool Fixture;
+        private int pumpingTools;
+        internal Task RestoreToolsBroker()
+        {
+            if(Fixture||Interlocked.Exchange(ref pumpingTools,1)!=0)return Task.CompletedTask;
+            return Task.Run(()=>{try{ToolTunnelBroker.PumpStarts(Store);}catch(Exception error){try{Store.WriteRecord("tools-dispatcher.dpapi",new{error=Program.SafeError(error),updatedUtc=DateTime.UtcNow.ToString("o")});}catch(IOException){}}finally{Volatile.Write(ref pumpingTools,0);}});
+        }
         internal Func<ApplicationUpdateStatus> ApplicationUpdateStatusFixture;
         internal Func<Task<ApplicationUpdateStatus>> CheckApplicationUpdateFixture,DownloadApplicationUpdateFixture,InstallApplicationFixture;
         internal Action<bool,bool> SaveApplicationUpdatePreferencesFixture;
@@ -221,6 +227,7 @@ namespace Creezio.Switcher.Desktop
         {
             if (Fixture)
                 return;
+            await RestoreToolsBroker();
             await RestoreChatMonitoring();
             await RestoreWebhooks();
             if(resourceLinks==null)resourceLinks=ResourceLinkServer.Start(Store);

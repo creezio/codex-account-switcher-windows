@@ -60,7 +60,7 @@ namespace Creezio.Switcher
         public bool NetworkWarning { get; set; }
         public bool Running { get; set; }
         public string AppToolsPipe { get; set; }
-        public string Caption { get { return Phase=="unknown"?"État à vérifier":Phase=="stopping"?"Fermeture en cours":Phase=="error"?"Échec du lancement":!Running?"Fermée":WindowReady?"Ouverte":Phase=="starting"?"Démarrage en cours":"En arrière-plan"; } }
+        public string Caption { get { return Phase=="unknown"?"État à vérifier":Phase=="stopping"?"Fermeture en cours":Phase=="crashed"?"Arrêt inattendu":Phase=="error"?"Échec du lancement":!Running?"Fermée":WindowReady?"Ouverte":Phase=="starting"?"Démarrage en cours":"En arrière-plan"; } }
     }
     public sealed class DesktopPackage
     {
@@ -94,6 +94,10 @@ namespace Creezio.Switcher
             using(var sha=SHA256.Create()) return "Local\\Creezio.CodexInstance."+BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(Path.GetFullPath(directory).ToUpperInvariant()))).Replace("-","");
         }
     }
+    internal sealed class InstanceBusyException : InvalidOperationException
+    {
+        internal InstanceBusyException():base("Cette instance est déjà verrouillée par une opération ou par son hôte. Actualisez son état ; utilisez Redémarrer si son processus répond encore."){}
+    }
     internal sealed class InstanceLease : IDisposable
     {
         private readonly Mutex mutex;
@@ -102,7 +106,7 @@ namespace Creezio.Switcher
             mutex=new Mutex(false,InstancePaths.LockName(directory));
             bool acquired;
             try { acquired=mutex.WaitOne(0); } catch(AbandonedMutexException) { acquired=true; }
-            if(!acquired) {mutex.Dispose();throw new InvalidOperationException("Cette instance est ouverte ou en cours de lancement. Fermez uniquement cette instance avant de changer son compte.");}
+            if(!acquired) {mutex.Dispose();throw new InstanceBusyException();}
         }
         public void Dispose() {mutex.ReleaseMutex();mutex.Dispose();}
         public static bool Busy(string directory)
@@ -161,8 +165,7 @@ namespace Creezio.Switcher
         }
         internal static bool SameProcess(int id,long ticks)
         {
-            if(id<=0 || ticks<=0) return false;
-            try {using(var p=Process.GetProcessById(id)) return !p.HasExited && p.StartTime.ToUniversalTime().Ticks==ticks;} catch(ArgumentException){return false;}
+            return ProcessIdentity.Matches(id,ticks);
         }
         public InstanceState Probe(DesktopInstance instance)
         {
@@ -188,7 +191,7 @@ namespace Creezio.Switcher
                     string launch=state.LaunchId;
                     try{string requestPath=Path.Combine(folder,"launch.json");if(File.Exists(requestPath))launch=Json.Read<InstanceLaunch>(SafeFiles.ReadText(requestPath)).LaunchId;}catch{}
                     var failure=InstanceStartup.Read(folder,launch);
-                    if(failure!=null){state.LaunchId=launch;state.Phase="error";state.Message=failure.Message;}
+                    if(failure!=null){state.LaunchId=launch;state.Phase=failure.ErrorType=="CodexUnexpectedExit"?"crashed":"error";state.Message=failure.Message;}
                     else if(state.LaunchId!=launch){state.Phase="stopped";state.Message=null;}
                 }
                 return state;
@@ -196,8 +199,13 @@ namespace Creezio.Switcher
         }
         internal static void Reconcile(InstanceState state,bool held,bool desktop,bool window)
         {
+            bool interrupted=state.Running&&state.DesktopPid>0&&state.DesktopStartTicks>0&&new[]{"running","background","starting"}.Contains(state.Phase);
             state.Running=held||desktop;state.WindowReady=desktop&&window;
-            if(!state.Running){if(state.Phase!="error")state.Phase="stopped";state.AppToolsPipe=null;return;}
+            if(!state.Running){
+                if(interrupted){state.Phase="crashed";state.Message=InstanceStartup.InterruptedMessage;}
+                else if(state.Phase!="error"&&state.Phase!="crashed")state.Phase="stopped";
+                state.AppToolsPipe=null;return;
+            }
             if(state.Phase=="stopping"||state.Phase=="error"||state.Phase=="unknown")return;
             // Old hosts report "starting" forever after the user closes the last window.
             bool started=state.DesktopStartTicks>0&&DateTime.UtcNow.Ticks-state.DesktopStartTicks>TimeSpan.FromSeconds(45).Ticks;

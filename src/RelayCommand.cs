@@ -9,6 +9,7 @@ namespace Creezio.Switcher
     internal static class RelayCli
     {
         private static int Main(string[] args){
+            if(args.Length==4&&args[0]=="--tools-broker")return ToolTunnelBroker.Run(args[1],args[2],args[3]);
             if(args.Length==2&&args[0]=="--webhook-worker")return WebhookWorker.Run(args[1]);
             if(args.Length==2&&args[0]=="--conversation-schedule-worker")return PortalScheduleWorker.Run(args[1]);
             if(args.Length==2&&args[0]=="--chat-watch-worker")return ChatWatchWorker.Run(args[1]);

@@ -23,6 +23,8 @@ internal static class TestRunner
     private static string Folder(string name) {string path=Path.Combine(sandbox,name);Directory.CreateDirectory(path);return path;}
     public static int Main(string[] args)
     {
+        if(args.Length==5&&args[0]=="--tool-concurrency-child")return ToolConcurrencyTests.Child(args[1],args[2],args[3],args[4]);
+        if(args.Length>=4&&args[0]=="--tool-broker-fixture")return ToolBrokerTests.Child(args);
         if(args.Length==2&&args[0]=="--atomic-crash")return StartupRecoveryTests.Crash(Path.GetFullPath(args[1]));
         sandbox=Path.GetFullPath(args.Length>0?args[0]:"work\\tests");
         if(Directory.Exists(sandbox) && Directory.GetFileSystemEntries(sandbox).Length>0) {Console.Error.WriteLine("Test directory must be empty.");return 2;}
@@ -30,7 +32,12 @@ internal static class TestRunner
         try
         {
             string a=FakeAuth("alice","workspace-a"),b=FakeAuth("bob","workspace-b");
-            if(args.Length==2&&args[1]=="--conversation-transfers"){ConversationTransferTests.RunAll(Check,sandbox);TransferTests.RunAll(Check,sandbox);ThreadCopyTests.RunAll(Check,sandbox,a,b);GeneralRelayTests.RunAll(Check,sandbox);PortalManagementHttpTests.RunAll(Check,sandbox);Console.WriteLine(passed+" tests passed.");return 0;}
+            if(args.Length==2&&args[1]=="--tool-resume"){ToolResumeTests.RunAll(Check,sandbox);Console.WriteLine(passed+" tests passed.");return 0;}
+            if(args.Length==2&&args[1]=="--tool-concurrency"){ToolConcurrencyTests.RunAll(Check,sandbox);ToolBrokerTests.RunAll(Check,sandbox);ToolPayloadTests.RunAll(Check,sandbox);Console.WriteLine(passed+" tests passed.");return 0;}
+            if(args.Length==2&&args[1]=="--tool-payload"){ToolPayloadTests.RunAll(Check,sandbox);Console.WriteLine(passed+" tests passed.");return 0;}
+            if(args.Length==2&&args[1]=="--instances"){InstanceTests.RunAll(Check,sandbox,a,b);ProcessResourceTests.RunAll(Check);AtomicReplaceTests.RunAll(Check,sandbox);SwitcherLifecycleTests.RunAll(Check,sandbox);Console.WriteLine(passed+" tests passed.");return 0;}
+            if(args.Length==2&&args[1]=="--work-conversations"){WorkConversationTests.RunAll(Check,sandbox);WorkReadContextTests.RunAll(Check,sandbox);WorkNativeCatalogTests.RunAll(Check,sandbox);WorkAttachmentTests.RunAll(Check,sandbox);Console.WriteLine(passed+" tests passed.");return 0;}
+            if(args.Length==2&&args[1]=="--conversation-transfers"){WorkConversationTests.RunAll(Check,sandbox);ConversationTransferTests.RunAll(Check,sandbox);TransferTests.RunAll(Check,sandbox);ThreadCopyTests.RunAll(Check,sandbox,a,b);GeneralRelayTests.RunAll(Check,sandbox);PortalManagementHttpTests.RunAll(Check,sandbox);Console.WriteLine(passed+" tests passed.");return 0;}
             if(args.Length==2&&args[1]=="--plugins"){PortalPluginTests.RunAll(Check,sandbox);Console.WriteLine(passed+" tests passed.");return 0;}
             if(args.Length==2&&args[1]=="--skills"){PortalSkillTests.RunAll(Check,sandbox);PortalManagementHttpTests.RunAll(Check,sandbox);Console.WriteLine(passed+" tests passed.");return 0;}
             if(args.Length==2&&args[1]=="--management"){ConversationTransferTests.RunAll(Check,sandbox);PortalSkillTests.RunAll(Check,sandbox);PortalConversationManagementTests.RunAll(Check,sandbox);DesktopGoalProxyTests.RunAll(Check,sandbox);PortalNativeHeadlessTests.RunAll(Check,sandbox);PortalManagementHttpTests.RunAll(Check,sandbox);Console.WriteLine(passed+" tests passed.");return 0;}
@@ -43,6 +50,7 @@ internal static class TestRunner
                 Console.WriteLine(passed+" tests passed.");return 0;
             }
             if(args.Length==2&&args[1]=="--mcp-bootstrap"){
+                PrivateDirectoryTests.RunAll(Check,sandbox);
                 RelayMcpBootstrapTests.RunAll(Check,sandbox);
                 Console.WriteLine(passed+" tests passed.");return 0;
             }
@@ -56,7 +64,7 @@ internal static class TestRunner
             }
             if(args.Length==2&&args[1]=="--tool-contract"){
                 ToolContractCompatibilityTests.RunAll(Check,sandbox);
-                ToolTunnelTests.RunAll(Check,sandbox);GlobalToolAccessTests.RunAll(Check,sandbox);SitesArchiveTests.RunAll(Check,sandbox);
+                ToolTunnelTests.RunAll(Check,sandbox);GlobalToolAccessTests.RunAll(Check,sandbox);SitesArchiveTests.RunAll(Check,sandbox);ToolResumeTests.RunAll(Check,sandbox);ToolConcurrencyTests.RunAll(Check,sandbox);ToolBrokerTests.RunAll(Check,sandbox);ToolPayloadTests.RunAll(Check,sandbox);
                 Console.WriteLine(passed+" tests passed.");return 0;
             }
             if(args.Length==2&&args[1]=="--cloud-budget"){
@@ -128,7 +136,12 @@ internal static class TestRunner
             ThreadCopyTests.RunAll(Check,sandbox,a,b);
             TransferTests.RunAll(Check,sandbox);
             ConversationTransferTests.RunAll(Check,sandbox);
+            WorkConversationTests.RunAll(Check,sandbox);WorkReadContextTests.RunAll(Check,sandbox);WorkNativeCatalogTests.RunAll(Check,sandbox);WorkAttachmentTests.RunAll(Check,sandbox);
             ToolContractCompatibilityTests.RunAll(Check,sandbox);ToolTunnelTests.RunAll(Check,sandbox);GlobalToolAccessTests.RunAll(Check,sandbox);SitesArchiveTests.RunAll(Check,sandbox);
+            ToolConcurrencyTests.RunAll(Check,sandbox);
+            ToolResumeTests.RunAll(Check,sandbox);
+            ToolBrokerTests.RunAll(Check,sandbox);
+            ToolPayloadTests.RunAll(Check,sandbox);
             Check("native file upload protocol suite",()=>Assert(NativeFileUploadTests.Main(new[]{Folder("native-file-upload")})==0,"native file upload regression"));
             SharedPagesTests.RunAll(Check,sandbox);ResourceLinksTests.RunAll(Check,sandbox);
             HeadlessToolTests.RunAll(Check,sandbox);
@@ -142,6 +155,7 @@ internal static class TestRunner
             CodexCompatibilityTests.RunAll(Check,sandbox);
             GeneralRelayTests.RunAll(Check,sandbox);
             WebhookTests.RunAll(Check,sandbox);WebhookHttpAuthTests.RunAll(Check,sandbox);CloudflareTunnelTests.RunAll(Check,sandbox);WebhookDispatchTests.RunAll(Check,sandbox);WebhookChatTests.RunAll(Check,sandbox);WebhookWebSocketTests.RunAll(Check,sandbox);PortalTests.RunAll(Check,sandbox);PortalMcpTests.RunAll(Check,sandbox);PortalHttpTests.RunAll(Check,sandbox);PortalComposerOptionsTests.RunAll(Check,sandbox);PortalComposerTests.RunAll(Check,sandbox);PortalPermissionTests.RunAll(Check,sandbox);PortalAttachmentTests.RunAll(Check,sandbox);
+            PrivateDirectoryTests.RunAll(Check,sandbox);
             RelayMcpBootstrapTests.RunAll(Check,sandbox);
             SwitcherUpdateTests.RunAll(Check,sandbox);
             SwitcherLifecycleTests.RunAll(Check,sandbox);

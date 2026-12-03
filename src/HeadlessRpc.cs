@@ -25,9 +25,44 @@ namespace Creezio.Switcher
         internal string Code {get;private set;}
         internal string Method {get;private set;}
         internal string Diagnostic {get;private set;}
+        internal string Category {get;private set;}
         internal bool RequestMayHaveBeenSent {get;private set;}
-        internal HeadlessRpcException(string code,string method,bool sent,string diagnostic=null):base("Le moteur Codex sans interface a refusé ou interrompu cette opération ("+code+"). Aucun renvoi automatique.")
-        {Code=code;Method=method;RequestMayHaveBeenSent=sent;Diagnostic=diagnostic!=null&&Regex.IsMatch(diagnostic,"^[A-Za-z0-9_.:-]{1,120}$")?diagnostic:null;}
+        private static readonly HashSet<string> LocalCodes=new HashSet<string>(new[]{"unknown","rpc-unknown","engine-busy","executable","identity","method","permanent-account","profile","refresh-coordination","server-identity","startup","timeout","tools-only","transport","uncertain","interaction-required","tools-starting","tools-draining"},StringComparer.Ordinal);
+        private static readonly HashSet<string> NativeMethods=new HashSet<string>(new[]{"initialize","account/read","account/rateLimits/read","account/chatgptAuthTokens/refresh","thread/start","thread/resume","thread/read","thread/list","thread/fork","thread/archive","thread/unarchive","thread/unsubscribe","thread/items/list","thread/turns/list","thread/name/set","thread/settings/update","thread/goal/clear","turn/start","turn/interrupt","turn/steer","app/installed","plugin/installed","skills/list","model/list","config/read","config/mcpServer/reload","mcpServerStatus/list","mcpServer/tool/call","item/commandExecution/requestApproval","item/fileChange/requestApproval","item/permissions/requestApproval","item/tool/requestUserInput"},StringComparer.Ordinal);
+        internal static bool KnownCode(string code){return code!=null&&(LocalCodes.Contains(code)||Regex.IsMatch(code,@"\Arpc--?[0-9]{1,12}\z"));}
+        private static string SafeCode(string code){return KnownCode(code)?code:"unknown";}
+        private static string LocalCategory(string code)
+        {
+            if(code=="interaction-required")return "approval";
+            if(new[]{"identity","server-identity","refresh-coordination"}.Contains(code))return "authentication";
+            if(new[]{"permanent-account","tools-only","method"}.Contains(code))return "permission";
+            return "unknown";
+        }
+        private static string SafeCategory(string category){return new[]{"approval","authentication","permission","unknown"}.Contains(category)?category:"unknown";}
+        internal HeadlessRpcException(string code,string method,bool sent,string diagnostic=null,string category=null):base("Le moteur Codex sans interface a refusé ou interrompu cette opération ("+SafeCode(code)+"). Aucun renvoi automatique.")
+        {
+            Code=SafeCode(code);Method=method!=null&&NativeMethods.Contains(method)?method:null;RequestMayHaveBeenSent=sent;Diagnostic=diagnostic!=null&&Regex.IsMatch(diagnostic,@"\A[A-Za-z0-9_.:-]{1,120}\z")?diagnostic:null;
+            string local=LocalCategory(Code);Category=local!="unknown"?local:SafeCategory(category);
+        }
+        private static string MarkerCategory(string marker)
+        {
+            if(new[]{"approval","approval_required","interaction_required","user_input_required"}.Contains(marker))return "approval";
+            if(new[]{"authentication","authentication_required","authentication_error","authentication_failed","unauthorized","unauthenticated","invalid_api_key","invalid_token","token_expired","expired_token","login_required"}.Contains(marker))return "authentication";
+            if(new[]{"permission","permission_denied","permission_error","forbidden","insufficient_permissions","access_denied"}.Contains(marker))return "permission";
+            return "unknown";
+        }
+        internal static string NativeCategory(object error)
+        {
+            // Exact protocol markers and these known refusal literals only.
+            // The native text is inspected in memory and never retained or
+            // exported. In particular -32603 alone has no category.
+            string text=Json.Str(Json.Get(error,"message"));
+            if(new[]{"MCP tool call requires approval, but approval policy is never","User interaction is required. No approval or credentials were supplied by the background client.","The explicit user response was not available. No approval was supplied."}.Contains(text))return "approval";
+            var data=Json.Get(error,"data");var nested=Json.Get(data,"error");string result="unknown";
+            var markers=new[]{Json.Str(Json.Get(error,"code")),Json.Str(Json.Get(data,"code")),Json.Str(Json.Get(data,"type")),Json.Str(Json.Get(data,"kind")),Json.Str(Json.Get(data,"category")),Json.Str(Json.Get(data,"reason")),Json.Str(Json.Get(nested,"code")),Json.Str(Json.Get(nested,"type")),Json.Str(Json.Get(nested,"category"))};
+            foreach(string marker in markers){string found=MarkerCategory(marker);if(found=="approval")return found;if(found=="authentication"||found=="permission"&&result=="unknown")result=found;}
+            return result;
+        }
     }
     internal sealed class HeadlessInteractionException : HeadlessRpcException
     {
@@ -71,19 +106,19 @@ namespace Creezio.Switcher
             return start;
         }
         internal static StreamWriter Utf8Input(Stream stream){return new StreamWriter(stream,new UTF8Encoding(false)){AutoFlush=true};}
-        internal HeadlessProcessWire(string executable,string home,CancellationToken token)
+        internal HeadlessProcessWire(string executable,string home,CancellationToken token,bool toolsOnly=false)
         {
             if(!Path.IsPathRooted(executable)||!File.Exists(executable))throw new HeadlessRpcException("executable",null,false);
-            profileLease=AcquireProfileLease(home,token);
+            profileLease=AcquireProfileLease(home,token,toolsOnly);
             process=new Process{StartInfo=StartInfo(executable,home),EnableRaisingEvents=true};
             process.Exited+=delegate{RecordExit();Task.Run((Func<Task>)FinishExit);};
             try{process.Start();job=new ProcessJob(process);input=Utf8Input(process.StandardInput.BaseStream);errorDrain=Task.Run((Func<Task>)DrainError);Task.Run((Func<Task>)ReadOutput);}
             catch{Dispose();throw new HeadlessRpcException("startup",null,false);}
         }
-        internal static IDisposable AcquireProfileLease(string home,CancellationToken token)
+        internal static IDisposable AcquireProfileLease(string home,CancellationToken token,bool toolsOnly=false)
         {
             home=Path.GetFullPath(home);SafeFiles.RejectLinks(home);if(!Directory.Exists(home))throw new HeadlessRpcException("profile",null,false);
-            string path=Path.Combine(home,".creezio-headless-engine.lock");var end=DateTime.UtcNow.AddMilliseconds(500);
+            string path=Path.Combine(home,toolsOnly?".creezio-headless-tools-engine.lock":".creezio-headless-engine.lock");var end=DateTime.UtcNow.AddMilliseconds(500);
             do{
                 token.ThrowIfCancellationRequested();
                 try{SafeFiles.RejectLinks(path);return new FileStream(path,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
@@ -143,6 +178,7 @@ namespace Creezio.Switcher
         private readonly SemaphoreSlim gate=new SemaphoreSlim(1,1);
         private readonly ConcurrentDictionary<int,TaskCompletionSource<object>> pending=new ConcurrentDictionary<int,TaskCompletionSource<object>>();
         private readonly ConcurrentDictionary<int,string> methods=new ConcurrentDictionary<int,string>();
+        private readonly ConcurrentDictionary<int,byte> unfinishedTools=new ConcurrentDictionary<int,byte>();
         private readonly CancellationTokenSource lifetime=new CancellationTokenSource();
         private bool initialized;
         private volatile bool disposed;
@@ -150,6 +186,10 @@ namespace Creezio.Switcher
         private string closeDiagnostic;
         private HeadlessInteractionException interaction;
         internal bool AllowAccountRefresh {get;set;}
+        // Only the dedicated tools broker opts in. Mission runtimes retain their
+        // existing lifecycle, approval handling and exclusive model-turn gate.
+        internal bool ConcurrentToolCalls {get;set;}
+        internal bool HasPendingToolCalls {get{return !unfinishedTools.IsEmpty;}}
         public Func<string,object,CancellationToken,Task<object>> RequestHandler {get;set;}
         public int ProcessId {get{var process=wire as HeadlessProcessWire;return process==null?0:process.ProcessId;}}
         public long ProcessStartedTicks {get{var process=wire as HeadlessProcessWire;return process==null?0:process.ProcessStartedTicks;}}
@@ -159,6 +199,11 @@ namespace Creezio.Switcher
             :this(executable,home,expectedAccountKey,CancellationToken.None){}
         public HeadlessRpc(string executable,string home,string expectedAccountKey,CancellationToken token)
             :this(CreateWire(executable,home,expectedAccountKey,token),()=>ReadProfile(home,expectedAccountKey),expectedAccountKey){}
+        internal static HeadlessRpc CreateTools(string executable,string home,string account,CancellationToken token)
+        {
+            ReadProfile(home,account);
+            return new HeadlessRpc(new HeadlessProcessWire(executable,Path.GetFullPath(home),token,true),()=>ReadProfile(home,account),account){ConcurrentToolCalls=true};
+        }
         internal HeadlessRpc(IHeadlessWire wire,Func<AuthIdentity> read,string expectedAccountKey)
         {
             if(wire==null||read==null||String.IsNullOrWhiteSpace(expectedAccountKey))throw new ArgumentException("Association Codex absente.");
@@ -186,10 +231,16 @@ namespace Creezio.Switcher
             if(method.StartsWith("account/login/",StringComparison.Ordinal)||method=="account/logout")throw new HeadlessRpcException("permanent-account",method,false);
             bool refresh=method=="account/read"&&Object.Equals(Json.Get(Json.Read<object>(Json.Write(arguments)),"refreshToken"),true);
             if(refresh&&!AllowAccountRefresh)throw new HeadlessRpcException("refresh-coordination",method,false);
+            bool concurrent=ConcurrentToolCalls;
+            if(concurrent&&(refresh||!new[]{"thread/start","account/read","app/installed","mcpServerStatus/list","mcpServer/tool/call","config/mcpServer/reload"}.Contains(method)||method=="thread/start"&&!Object.Equals(Json.Get(Json.Read<object>(Json.Write(arguments)),"ephemeral"),true)))throw new HeadlessRpcException("tools-only",method,false);
             await gate.WaitAsync(token).ConfigureAwait(false);
+            bool held=true;
             try{
                 if(disposed)throw new ObjectDisposedException("HeadlessRpc");Identity();
-                if(!initialized){await Rpc("initialize",new{clientInfo=new{name="creezio_account_switcher",title="Creezio Account Switcher",version=RelayWorker.Version},capabilities=new{experimentalApi=true}},token).ConfigureAwait(false);wire.Send(Json.Write(new{method="initialized"}));initialized=true;}
+                if(!initialized){await Rpc("initialize",new{clientInfo=new{name="creezio_account_switcher",title="Creezio Account Switcher",version=RelayWorker.Version},capabilities=new{experimentalApi=true}},concurrent?CancellationToken.None:token).ConfigureAwait(false);wire.Send(Json.Write(new{method="initialized"}));initialized=true;}
+                // The wire already correlates responses by id and synchronizes
+                // writes. Only initialization must finish before other requests.
+                if(concurrent){held=false;gate.Release();token.ThrowIfCancellationRequested();}
                 var before=Identity();
                 if(!refresh){var account=await Rpc("account/read",new{refreshToken=false},token).ConfigureAwait(false);VerifyAccount(account,Identity());}
                 if(interaction!=null&&!ReadOnly(method)&&RequestHandler==null)throw interaction;
@@ -198,18 +249,18 @@ namespace Creezio.Switcher
                 if(before.AccountId!=after.AccountId||before.Key!=after.Key)throw new HeadlessRpcException("identity",method,true);
                 if(method=="account/read")VerifyAccount(result,after);
                 return result;
-            }finally{gate.Release();}
+            }finally{if(held)gate.Release();}
         }
         private async Task<object> Rpc(string method,object arguments,CancellationToken token)
         {
             int id=Interlocked.Increment(ref sequence);bool sent=false;var completion=new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);methods[id]=method;pending[id]=completion;
             try{
                 using(var deadline=CancellationTokenSource.CreateLinkedTokenSource(token,lifetime.Token)){
-                    deadline.CancelAfter(TimeSpan.FromSeconds(50));token.ThrowIfCancellationRequested();sent=true;wire.Send(Json.Write(new{id=id,method=method,@params=arguments}));
+                    deadline.CancelAfter(TimeSpan.FromSeconds(50));token.ThrowIfCancellationRequested();string frame=ConcurrentToolCalls?ToolPayloadLimits.WriteRequest(new{id=id,method=method,@params=arguments}):Json.Write(new{id=id,method=method,@params=arguments});if(ConcurrentToolCalls&&method=="mcpServer/tool/call")unfinishedTools.TryAdd(id,0);sent=true;wire.Send(frame);
                     using(deadline.Token.Register(()=>completion.TrySetCanceled()))return await completion.Task.ConfigureAwait(false);
                 }
-            }catch(OperationCanceledException){Dispose();if(sent&&!ReadOnly(method))throw new HeadlessRpcException("uncertain",method,true);if(token.IsCancellationRequested)throw new OperationCanceledException(token);throw new HeadlessRpcException("timeout",method,sent);}
-            catch(HeadlessRpcException error){if(sent&&!ReadOnly(method)&&error.Code=="transport"){Dispose();throw new HeadlessRpcException("uncertain",method,true,error.Diagnostic);}throw;}
+            }catch(OperationCanceledException){if(!ConcurrentToolCalls)Dispose();if(sent&&!ReadOnly(method))throw new HeadlessRpcException("uncertain",method,true);if(token.IsCancellationRequested)throw new OperationCanceledException(token);throw new HeadlessRpcException("timeout",method,sent);}
+            catch(HeadlessRpcException error){if(sent&&!ReadOnly(method)&&error.Code=="transport"){Dispose();throw new HeadlessRpcException("uncertain",method,true,error.Diagnostic,error.Category);}throw;}
             catch(Exception error){Dispose();throw new HeadlessRpcException(sent&&!ReadOnly(method)?"uncertain":"transport",method,sent,"local-"+error.GetType().Name);}
             finally{TaskCompletionSource<object> ignored;pending.TryRemove(id,out ignored);string ignoredMethod;methods.TryRemove(id,out ignoredMethod);}
         }
@@ -232,9 +283,10 @@ namespace Creezio.Switcher
                     return;
                 }
                 int value;if(id==null||!Int32.TryParse(Convert.ToString(id,System.Globalization.CultureInfo.InvariantCulture),out value))return;
+                byte finished;unfinishedTools.TryRemove(value,out finished);
                 TaskCompletionSource<object> target;if(!pending.TryGetValue(value,out target))return;
                 var error=Json.Get(message,"error");
-                if(error!=null){string code=Convert.ToString(Json.Get(error,"code"),System.Globalization.CultureInfo.InvariantCulture);if(!Regex.IsMatch(code??"","^-?[0-9]{1,12}$"))code="unknown";string methodName;methods.TryGetValue(value,out methodName);target.TrySetException(new HeadlessRpcException("rpc-"+code,methodName,true));}
+                if(error!=null){string code=Convert.ToString(Json.Get(error,"code"),System.Globalization.CultureInfo.InvariantCulture);if(!Regex.IsMatch(code??"",@"\A-?[0-9]{1,12}\z"))code="unknown";string methodName;methods.TryGetValue(value,out methodName);target.TrySetException(new HeadlessRpcException("rpc-"+code,methodName,true,null,HeadlessRpcException.NativeCategory(error)));}
                 else if(Json.Obj(message).ContainsKey("result"))target.TrySetResult(Json.Get(message,"result"));else throw new IOException();
             }catch(Exception error){Interlocked.CompareExchange(ref closeDiagnostic,"protocol-"+error.GetType().Name,null);Closed();}
         }
@@ -245,8 +297,8 @@ namespace Creezio.Switcher
                 string thread=Json.Str(Json.Get(arguments,"threadId"));if(thread.Length>512||thread.Any(Char.IsControl))thread=null;
                 var notice=new HeadlessInteractionException(requestId,method,thread);var handler=RequestHandler;
                 if(handler==null||method.StartsWith("account/",StringComparison.Ordinal)){
-                    interaction=notice;var notify=InteractionRequired;if(notify!=null)try{notify(notice);}catch{}
-                    foreach(var target in pending.Values)target.TrySetException(notice);
+                    if(!ConcurrentToolCalls){interaction=notice;var notify=InteractionRequired;if(notify!=null)try{notify(notice);}catch{}
+                        foreach(var target in pending.Values)target.TrySetException(notice);}
                     wire.Send(Json.Write(new{id=id,error=new{code=-32000,message="User interaction is required. No approval or credentials were supplied by the background client."}}));
                     return;
                 }
@@ -265,7 +317,7 @@ namespace Creezio.Switcher
             if(Interlocked.Exchange(ref disposeStarted,1)!=0)return;
             disposed=true;
             try{lifetime.Cancel();wire.Message-=Output;wire.Closed-=Closed;wire.Dispose();}
-            finally{FailPending();lifetime.Dispose();}
+            finally{unfinishedTools.Clear();FailPending();lifetime.Dispose();}
         }
     }
 }

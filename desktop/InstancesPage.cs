@@ -126,19 +126,24 @@ namespace Creezio.Switcher.Desktop
             if(current==null)return;
             if(current.Instance.Archived){lifecycle.Children.Add(more);return;}
             var info=current;var state=info.State;bool busy=operations.TryGetValue(info.Instance.Id,out var progress);
+            bool failed=state.Phase=="error"||state.Phase=="crashed";
             bool blocked=busy||state.Phase=="unknown"||state.Phase=="stopping"||state.Phase=="starting";
-            var open=Ui.AsyncButton(busy?progress:state.WindowReady?"Afficher la fenêtre":state.Running?"Rouvrir la fenêtre":"Ouvrir Codex",()=>ManageInstance(info,"open"),Error,true);
+            var open=Ui.AsyncButton(busy?progress:failed?"Relancer l’instance":state.WindowReady?"Afficher la fenêtre":state.Running?"Rouvrir la fenêtre":"Ouvrir Codex",()=>ManageInstance(info,failed&&state.Running?"restart":"open"),Error,true);
             open.IsEnabled=!blocked;open.Margin=new Thickness(0,0,7,0);open.Padding=new Thickness(12,8,12,8);lifecycle.Children.Add(open);
+            ActionsMenu.Items.Add(new Separator());
+            var restart=MenuAction("Redémarrer",()=>ManageInstance(info,state.Running?"restart":"open"));restart.IsEnabled=!busy&&state.Phase!="unknown"&&state.Phase!="stopping";ActionsMenu.Items.Add(restart);
             if(state.Running){
-                ActionsMenu.Items.Add(new Separator());
-                var restart=MenuAction("Redémarrer",()=>ManageInstance(info,"restart"));restart.IsEnabled=!busy&&state.Phase!="unknown"&&state.Phase!="stopping";ActionsMenu.Items.Add(restart);
                 var close=MenuAction("Fermer",()=>ManageInstance(info,"close"));close.IsEnabled=restart.IsEnabled;ActionsMenu.Items.Add(close);
             }
+            var refresh=Ui.AsyncButton("Actualiser l’état",Refresh,Error);refresh.IsEnabled=!busy;
+            if(failed||state.Phase=="unknown")lifecycle.Children.Add(refresh);
+            var refreshMenu=MenuAction("Actualiser l’état",Refresh);refreshMenu.IsEnabled=!busy;ActionsMenu.Items.Add(refreshMenu);
             lifecycle.Children.Add(more);
             ActionsMenu.Items.Add(new Separator());
             var headless=MenuAction("Fonctionnement sans fenêtre…",async()=>{await HeadlessSettingsWindow.Open(Context,Shell,info.Instance.Id);await Refresh();});headless.IsEnabled=info.Instance.AccountKey!=null;ActionsMenu.Items.Add(headless);
             if(!busy&&state.Running&&!state.WindowReady)Notice.Text=state.Phase=="background"?"La fenêtre est fermée ; Codex fonctionne encore en arrière-plan.":state.Message??state.Caption;
-            if(!busy&&!state.Running&&state.Phase=="error")Notice.Text=state.Message??"Le lancement a échoué. Réessayez ou consultez le diagnostic.";
+            if(!busy&&failed)Notice.Text=state.Message??"Le lancement a échoué. Cliquez sur « Relancer l’instance » pour réessayer.";
+            if(!busy&&state.Phase=="unknown")Notice.Text=state.Message??"L’état de cette instance doit être vérifié. Cliquez sur « Actualiser l’état ».";
         }
         private MenuItem MenuAction(string label,Func<Task> action)
         {

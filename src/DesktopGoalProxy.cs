@@ -173,9 +173,23 @@ namespace Creezio.Switcher
             string[] flags={"--oss","--search","--full-auto","--dangerously-bypass-approvals-and-sandbox","--no-alt-screen"};
             for(int at=0;at<args.Length;at++){string arg=args[at];if(values.Contains(arg)){if(++at>=args.Length)return -1;continue;}if(flags.Contains(arg)||arg.StartsWith("--",StringComparison.Ordinal)&&arg.Contains("="))continue;return arg.StartsWith("-",StringComparison.Ordinal)?-1:at;}return -1;
         }
+        // The desktop reads policy before opening a persistent app-server. This
+        // one-shot command must keep the native output and exit code intact.
+        private static bool StartupConfig(string[] args)
+        {
+            int at=CommandIndex(args);if(at<0||args[at]!="app-server")return false;bool print=false;
+            for(at++;at<args.Length;at++){
+                string arg=args[at];
+                if(arg=="--print-startup-config"){print=true;continue;}
+                if(new[]{"-c","--config","--enable","--disable","--listen","--startup-client-info"}.Contains(arg)){if(++at>=args.Length)return false;continue;}
+                if(!arg.StartsWith("-",StringComparison.Ordinal))return false;
+            }
+            return print;
+        }
         private static bool ServerSession(string[] args)
         {
             int at=CommandIndex(args);if(at<0)return args!=null&&args.Contains("app-server");if(args[at]!="app-server")return false;
+            if(StartupConfig(args))return false;
             return !args.Skip(at+1).Any(a=>new[]{"--help","-h","--version","-V","generate-ts","generate-json-schema"}.Contains(a));
         }
         internal static bool AppServer(string[] args)
@@ -204,6 +218,23 @@ namespace Creezio.Switcher
             foreach(string key in start.EnvironmentVariables.Keys.Cast<string>().ToArray())if(key.StartsWith("CREEZIO_DESKTOP_BRIDGE_",StringComparison.OrdinalIgnoreCase))start.EnvironmentVariables.Remove(key);
             start.EnvironmentVariables["CODEX_CLI_PATH"]=executable;start.EnvironmentVariables["CODEX_HOME"]=home;start.EnvironmentVariables["CODEX_SQLITE_HOME"]=home;return start;
         }
+        internal static int RunAuxiliary(string executable,string home,string[] args,Stream input,Stream output,Stream error)
+        {
+            // A hidden Windows child does not reliably inherit the desktop's
+            // redirected handles. Pump opaque bytes on all three streams.
+            using(var process=Process.Start(StartInfo(executable,home,args,true))){
+                var stdout=process.StandardOutput.BaseStream.CopyToAsync(output);
+                var stderr=process.StandardError.BaseStream.CopyToAsync(error);
+                var stdin=process.StandardInput.BaseStream;
+                Task.Run(async()=>{
+                    try{await input.CopyToAsync(stdin).ConfigureAwait(false);}
+                    catch(IOException){}catch(ObjectDisposedException){}
+                    finally{try{stdin.Dispose();}catch(IOException){}catch(ObjectDisposedException){}}
+                });
+                process.WaitForExit();stdout.GetAwaiter().GetResult();stderr.GetAwaiter().GetResult();
+                output.Flush();error.Flush();return process.ExitCode;
+            }
+        }
         private static T Read<T>(string path)
         {
             using(var stream=AtomicFiles.OpenRead(path,false,true)){if(stream.Length>1048576)throw new InvalidDataException();using(var reader=new StreamReader(stream,new UTF8Encoding(false,true)))return Json.Read<T>(reader.ReadToEnd());}
@@ -222,7 +253,7 @@ namespace Creezio.Switcher
                 string path=ResolveLaunchPath(Environment.GetEnvironmentVariable(LaunchEnvironment),Environment.GetEnvironmentVariable("CODEX_HOME"),args);
                 var launch=Launch(path);string home=InstancePaths.Home(launch.Root,launch.InstanceId);HeadlessRpc.ReadProfile(home,launch.AccountKey);
                 if(ServerSession(args)&&!AppServer(args))return 2;
-                if(!AppServer(args)){using(var process=Process.Start(StartInfo(launch.NativeCodexExecutable,home,args,false))){process.WaitForExit();return process.ExitCode;}}
+                if(!AppServer(args))return RunAuxiliary(launch.NativeCodexExecutable,home,args,Console.OpenStandardInput(),Console.OpenStandardOutput(),Console.OpenStandardError());
                 using(var host=new Host(path,launch,home))return host.Run(args);
             }catch{return 1;}
         }
@@ -313,7 +344,7 @@ namespace Creezio.Switcher
         [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]private static extern bool Process32Next(IntPtr handle,ref Entry entry);
         [DllImport("kernel32.dll")]private static extern bool CloseHandle(IntPtr handle);
         [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]private struct Entry{public uint Size,Usage,Pid;public UIntPtr Heap;public uint Module,Threads,Parent;public int Priority;public uint Flags;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)]public string Exe;}
-        private static bool Descends(int pid,int ancestor,long ticks)
+        internal static bool Descends(int pid,int ancestor,long ticks)
         {
             var parents=new Dictionary<int,int>();IntPtr handle=CreateToolhelp32Snapshot(2,0);if(handle==new IntPtr(-1))return false;
             try{var entry=new Entry{Size=(uint)Marshal.SizeOf(typeof(Entry))};if(Process32First(handle,ref entry))do{parents[(int)entry.Pid]=(int)entry.Parent;}while(Process32Next(handle,ref entry));}finally{CloseHandle(handle);}

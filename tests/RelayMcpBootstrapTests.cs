@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -26,14 +27,14 @@ internal static class RelayMcpBootstrapTests
     private const string Initialized="{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
     private sealed class Child : IRelayMcpChild
     {
-        internal readonly string Version;internal readonly List<string> Methods=new List<string>(),Notifications=new List<string>();internal int Calls,Disposed;internal bool CrashCall,FailInitialize,WrongInitializeId,LoseResponse;internal Action DuringCall;private bool alive=true;
+        internal readonly string Version;internal readonly List<string> Methods=new List<string>(),Notifications=new List<string>();internal int Calls,Disposed,LoseResponseId;internal bool CrashCall,FailInitialize,WrongInitializeId,LoseResponse;internal Action DuringCall;private bool alive=true;
         internal Child(string version){Version=version;}
         public bool Alive {get{return alive;}}
         public string Exchange(string request)
         {
-            if(!alive)throw new IOException("Fictional dead child");var value=Read(request);string method=Json.Str(Json.Get(value,"method"));Methods.Add(method);
+            if(!alive)throw new IOException("Fictional dead child");var value=Read(request);string method=Json.Str(Json.Get(value,"method"));lock(Methods)Methods.Add(method);
             if(method=="initialize"){if(FailInitialize)throw new IOException("Fictional handshake failure");return Json.Write(new{jsonrpc="2.0",id=WrongInitializeId?(object)999:Json.Get(value,"id"),result=new{protocolVersion="2025-11-25",capabilities=new{tools=new{}},serverInfo=new{name="creezio-relay",version=Version}}});}
-            if(method=="tools/call"){Calls++;if(DuringCall!=null)DuringCall();if(CrashCall){alive=false;throw new IOException("Fictional child crashed after accepting tool call");}if(LoseResponse)throw new IOException("Fictional accepted request with a response still in flight");}
+            if(method=="tools/call"){Interlocked.Increment(ref Calls);if(DuringCall!=null)DuringCall();if(CrashCall){alive=false;throw new IOException("Fictional child crashed after accepting tool call");}if(LoseResponse||LoseResponseId!=0&&Convert.ToInt32(Json.Get(value,"id"))==LoseResponseId)throw new IOException("Fictional accepted request with a response still in flight");}
             return Json.Write(new{jsonrpc="2.0",id=Json.Get(value,"id"),result=new{engine=Version,method=method,tools=new object[0],ok=true}});
         }
         public void Notify(string notification){if(!alive)throw new IOException("Fictional dead child");Notifications.Add(Json.Str(Json.Get(Read(notification),"method")));}
@@ -43,10 +44,10 @@ internal static class RelayMcpBootstrapTests
     private sealed class Fixture : IDisposable
     {
         internal RelayMcpEnginePointer Next;internal readonly List<Child> Children=new List<Child>();internal readonly List<string> OutboundNotifications=new List<string>();internal readonly RelayMcpBootstrap.Session Session;internal Func<RelayMcpEnginePointer,Child> OverrideCreate;
-        internal Fixture(string root,string name,string version="0.28.0-beta.1")
+        internal Fixture(string root,string name,string version="0.28.0-beta.1",Action<RelayMcpBootstrapRuntime> observe=null)
         {
             string folder=Path.Combine(Path.GetFullPath(root),"mcp-bootstrap-tests",name+"-"+Guid.NewGuid().ToString("N").Substring(0,8)),home=Path.Combine(folder,"home");Directory.CreateDirectory(home);Next=Pointer(home,Path.Combine(folder,"CreezioRelay.exe"),version,"fictional-account");
-            Session=new RelayMcpBootstrap.Session(()=>Next,p=>{var child=OverrideCreate==null?new Child(p.Version):OverrideCreate(p);Children.Add(child);return child;},null,line=>OutboundNotifications.Add(Json.Str(Json.Get(Read(line),"method"))));
+            Session=new RelayMcpBootstrap.Session(()=>Next,p=>{var child=OverrideCreate==null?new Child(p.Version):OverrideCreate(p);Children.Add(child);return child;},observe,line=>OutboundNotifications.Add(Json.Str(Json.Get(Read(line),"method"))));
         }
         internal static RelayMcpEnginePointer Pointer(string home,string executable,string version,string account){return new RelayMcpEnginePointer{Home=home,Executable=executable,Version=version,AccountKey=account,Sha256=new string('a',64),UpdatedUtc=DateTime.UtcNow.ToString("o")};}
         internal void Initialize(){string response=Session.Handle(Request("initialize",1));Assert(Json.Get(Read(response),"error")==null,"Initial handshake failed");Session.Handle(Initialized);}
@@ -79,6 +80,119 @@ internal static class RelayMcpBootstrapTests
     }
     internal static void RunAll(Action<string,Action> check,string root)
     {
+        check("MCP child stdin uses exact UTF-8 bytes without a BOM for French and Unicode JSON",()=>{
+            const string frame="{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"fixture\",\"params\":{\"text\":\"\u00c9lectricit\u00e9, c\u00f4t\u00e9 fran\u00e7ais \u2014 pi\u00e8ces, s\u00e9curit\u00e9 \ud83d\udd27\"}}";var bytes=new MemoryStream();
+            using(var input=HeadlessProcessWire.Utf8Input(bytes)){input.WriteLine(frame);byte[] actual=bytes.ToArray(),expected=new UTF8Encoding(false,true).GetBytes(frame+Environment.NewLine);
+                Assert(actual.SequenceEqual(expected),"Child stdin used a console code page or changed Unicode bytes");Assert(actual.Length>3&&!(actual[0]==0xef&&actual[1]==0xbb&&actual[2]==0xbf),"Child stdin emitted a BOM rejected by strict MCP decoding");
+                using(var reader=new StreamReader(new MemoryStream(actual),new UTF8Encoding(false,true),false)){Assert(reader.ReadLine()==frame&&Convert.ToInt32(Json.Get(ToolPayloadLimits.ReadRequest<object>(frame),"id"))==42,"Strict child input could not recover the exact Unicode JSON request");}
+            }
+        });
+        check("MCP diagnostics do not hold initialization or tool calls while a runtime probe is blocked",()=>{
+            using(var entered=new ManualResetEventSlim())using(var release=new ManualResetEventSlim()){
+                var snapshots=new List<RelayMcpBootstrapRuntime>();int writes=0;
+                using(var reporter=new RelayMcpBootstrap.RuntimeReporter(state=>{snapshots.Add(state);if(Interlocked.Increment(ref writes)==1){entered.Set();Assert(release.Wait(5000),"Fictional diagnostics probe was never released");}}))using(var fixture=new Fixture(root,"async-diagnostics","0.28.0-beta.1",reporter.Publish)){
+                    Task drained;
+                    try{fixture.Initialize();Assert(entered.Wait(2000),"Diagnostics worker never entered the fixture probe");Assert(!Failed(()=>fixture.Session.Handle(Request("tools/list",2))),"Diagnostics blocked initialized tool traffic");}
+                    finally{drained=reporter.Complete();release.Set();}
+                    Assert(drained.Wait(3000)&&snapshots.Count>0&&snapshots.All(s=>s.AccountKey==fixture.Next.AccountKey&&RelayStore.SamePath(s.Home,fixture.Next.Home)),"Runtime diagnostics lost the account/home captured with its native child");
+                }
+            }
+        });
+        check("MCP diagnostics coalesce pending snapshots and drain the latest accepted state",()=>{
+            using(var entered=new ManualResetEventSlim())using(var release=new ManualResetEventSlim()){
+                var persisted=new List<string>();int writes=0;
+                using(var reporter=new RelayMcpBootstrap.RuntimeReporter(state=>{persisted.Add(state.State);if(Interlocked.Increment(ref writes)==1){entered.Set();Assert(release.Wait(5000),"Diagnostics fixture was never released");throw new IOException("Fictional diagnostics failure");}})){
+                    reporter.Publish(new RelayMcpBootstrapRuntime{State="first"});Assert(entered.Wait(2000),"First diagnostics snapshot was never accepted");
+                    for(int i=0;i<100;i++)reporter.Publish(new RelayMcpBootstrapRuntime{State="latest-"+i});var drained=reporter.Complete();reporter.Publish(new RelayMcpBootstrapRuntime{State="after-completion"});
+                    try{Assert(!drained.IsCompleted,"Diagnostics drain abandoned its active callback");}finally{release.Set();}
+                    Assert(drained.Wait(3000)&&persisted.SequenceEqual(new[]{"first","latest-99"}),"Diagnostics queued every update, lost the latest state, or admitted a snapshot after completion");
+                }
+            }
+        });
+        check("MCP runtime receipts never relabel a captured child with another current account",()=>{
+            string home=Path.Combine(root,"runtime-account-home");var snapshot=new RelayMcpBootstrapRuntime{Home=home,AccountKey="captured-account"};
+            Assert(RelayMcpBootstrap.RuntimeAccountMatches(snapshot,home,"captured-account"),"Matching runtime provenance was rejected");Assert(!RelayMcpBootstrap.RuntimeAccountMatches(snapshot,home,"new-account")&&!RelayMcpBootstrap.RuntimeAccountMatches(snapshot,Path.Combine(home,"other"),"captured-account"),"A delayed runtime receipt crossed an account or profile boundary");
+            snapshot.AccountKey=null;Assert(!RelayMcpBootstrap.RuntimeAccountMatches(snapshot,home,""),"An unbound diagnostics receipt could confirm a runtime");
+        });
+        check("MCP integration accepts the published multiplex parent without repeated cache repair",()=>{
+            var f=new ObservationFixture(root);string source=Path.Combine(f.Root,"source-plugin"),installed=Path.Combine(f.Root,"installed-plugin"),exe=Path.Combine(f.Root,"payload","CreezioRelay.exe"),version=RelayWorker.Version+"+fixture";
+            Directory.CreateDirectory(Path.Combine(source,".codex-plugin"));Directory.CreateDirectory(Path.Combine(installed,".codex-plugin"));File.WriteAllText(Path.Combine(source,".codex-plugin","plugin.json"),Json.Write(new{name=RelayIntegration.Name,version="source-version"}));File.WriteAllText(Path.Combine(source,".mcp.json"),"{}");File.WriteAllText(Path.Combine(source,"fixture.txt"),"stable fixture plugin bytes");
+            File.WriteAllText(Path.Combine(installed,".codex-plugin","plugin.json"),Json.Write(new{name=RelayIntegration.Name,version=version}));File.Copy(Path.Combine(source,"fixture.txt"),Path.Combine(installed,"fixture.txt"));File.WriteAllText(Path.Combine(installed,"connection.json"),Json.Write(new{Executable=exe,Root=f.Store.Root,Home=f.Home}));
+            string command=RelayMcpBootstrap.BootstrapExecutable(f.Store.Root,f.Home),mcp=Path.Combine(installed,".mcp.json");Action<string> configure=path=>File.WriteAllText(mcp,Json.Write(new{mcpServers=new Dictionary<string,object>{{RelayIntegration.Name,new{command=path,args=new[]{"--relay-mcp-bootstrap",f.Store.Root,f.Home}}}}}));configure(command);
+            string before=String.Join("|",Directory.GetFiles(installed,"*",SearchOption.AllDirectories).OrderBy(path=>path,StringComparer.Ordinal).Select(path=>path+":"+Hash(path)));
+            for(int attempt=0;attempt<4;attempt++)Assert(RelayIntegration.FilesMatch(source,installed,exe,f.Home,f.Store.Root,version),"A valid multiplex bootstrap was treated as drift requiring a random new cache version");
+            Assert(before==String.Join("|",Directory.GetFiles(installed,"*",SearchOption.AllDirectories).OrderBy(path=>path,StringComparer.Ordinal).Select(path=>path+":"+Hash(path))),"Repeated matching rewrote installed plugin files");
+            configure(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(command)),"CreezioRelay.exe"));Assert(!RelayIntegration.FilesMatch(source,installed,exe,f.Home,f.Store.Root,version),"The legacy parent path was accepted instead of the published protocol path");
+            configure(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(command)),"multiplex-v1","CreezioRelay.exe"));Assert(!RelayIntegration.FilesMatch(source,installed,exe,f.Home,f.Store.Root,version),"The immutable v1 parent bypassed protocol migration");
+            configure(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(command)),"multiplex-v2","CreezioRelay.exe"));Assert(!RelayIntegration.FilesMatch(source,installed,exe,f.Home,f.Store.Root,version),"The immutable v2 parent bypassed migration to explicit UTF-8 stdin");
+            configure(command);Assert(command.Contains("multiplex-v3")&&RelayIntegration.FilesMatch(source,installed,exe,f.Home,f.Store.Root,version),"Restoring the expected v3 parent still required cache replacement");
+        });
+        check("MCP prepare publishes multiplexing parent without rewriting the active legacy bootstrap",()=>{
+            var f=new ObservationFixture(root);string key=RelayIntegration.HomeKey(f.Home),folder=Path.Combine(f.Root,"integrations",key,"bootstrap"),legacy=Path.Combine(folder,"CreezioRelay.exe");Directory.CreateDirectory(folder);File.WriteAllText(legacy,"fictional active legacy parent: preserve these bytes");
+            string oldRecord="mcp-bootstrap-file-"+key+".dpapi";f.Store.WriteRecord(oldRecord,Fixture.Pointer(f.Home,legacy,"0.29.0-beta.15",f.Account));string oldHash=Hash(legacy),recordHash=Hash(Path.Combine(f.Store.Root,oldRecord));
+            string payload=Path.Combine(f.Root,"payload");Directory.CreateDirectory(payload);string executable=Path.Combine(payload,"CreezioRelay.exe");File.Copy(typeof(RelayMcpBootstrapTests).Assembly.Location,executable);
+            bool previous=RelayMcpBootstrap.ServerProcess;RelayMcpBootstrap.ServerProcess=false;
+            try{using(var active=new FileStream(legacy,FileMode.Open,FileAccess.Read,FileShare.Read)){
+                string published=RelayMcpBootstrap.Prepare(f.Store,f.Home,executable),expected=Path.Combine(folder,"multiplex-v3","CreezioRelay.exe");
+                Assert(RelayStore.SamePath(published,expected)&&RelayStore.SamePath(published,RelayMcpBootstrap.BootstrapExecutable(f.Store.Root,f.Home))&&File.Exists(published)&&Hash(published)==Hash(executable),"The new parent was not published at its distinct immutable protocol path");
+                Assert(Hash(legacy)==oldHash&&Hash(Path.Combine(f.Store.Root,oldRecord))==recordHash,"Publishing changed the running legacy parent or its receipt");
+                var pointer=f.Store.ReadRecord<RelayMcpEnginePointer>("mcp-engine-"+key+".dpapi");Assert(pointer.AccountKey==f.Account&&RelayStore.SamePath(pointer.Home,f.Home)&&RelayStore.SamePath(pointer.Executable,executable)&&pointer.Version==RelayWorker.Version,"Child publication changed account binding or did not pin the payload");
+                using(var immutable=new FileStream(published,FileMode.Open,FileAccess.Read,FileShare.Read))Assert(RelayStore.SamePath(RelayMcpBootstrap.Prepare(f.Store,f.Home,executable),published),"Repeated preparation replaced the immutable parent");f.AssertIdentity();
+            }}finally{RelayMcpBootstrap.ServerProcess=previous;}
+        });
+        check("MCP stdio dispatches sixteen accepted requests before their first response",()=>{
+            using(var entered=new CountdownEvent(16)){
+                var completions=new ConcurrentDictionary<int,TaskCompletionSource<string>>();var replies=new List<string>();bool initialized=false,notified=false;int released=0;
+                string input=Request("initialize",1)+"\n"+Initialized+"\n"+String.Join("\n",Enumerable.Range(2,16).Select(id=>Request("tools/call",id)))+"\n";
+                Func<string,Task<string>> dispatch=line=>{
+                    var value=Read(line);string method=Json.Str(Json.Get(value,"method"));if(method=="initialize"){initialized=true;return Task.FromResult(Json.Write(new{jsonrpc="2.0",id=1,result=new{ok=true}}));}
+                    if(method=="notifications/initialized"){Assert(initialized,"Notification preceded initialize");notified=true;return Task.FromResult<string>(null);}
+                    Assert(initialized&&notified,"Tool dispatch overtook initialization or its notification");int id=Convert.ToInt32(Json.Get(value,"id"));var completion=new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);Assert(completions.TryAdd(id,completion),"Fixture request was replayed");entered.Signal();if(Volatile.Read(ref released)!=0)completion.TrySetResult(Json.Write(new{jsonrpc="2.0",id=id,result=new{receipt=id}}));return completion.Task;
+                };
+                var pump=Task.Run(()=>RelayMcp.RunStdio(new StringReader(input),line=>replies.Add(line),dispatch));
+                try{Assert(entered.Wait(5000),"Stdio waited for an earlier response before dispatching another request");Assert(replies.Count==1,"A held request completed before its fixture response");}
+                finally{Volatile.Write(ref released,1);foreach(var pair in completions.OrderByDescending(p=>p.Key))pair.Value.TrySetResult(Json.Write(new{jsonrpc="2.0",id=pair.Key,result=new{receipt=pair.Key}}));}
+                Assert(pump.Wait(5000)&&replies.Count==17,"EOF abandoned accepted requests or a response was lost");
+                Assert(replies.Select(line=>Convert.ToInt32(Json.Get(Read(line),"id"))).OrderBy(id=>id).SequenceEqual(Enumerable.Range(1,17)),"Stdio duplicated or changed a response id");
+            }
+        });
+        check("MCP child response multiplexer accepts bounded inline content beyond four MiB",()=>{
+            string request=ToolPayloadLimits.WriteRequest(new{jsonrpc="2.0",id=901,method="tools/call",@params=new{name="call_shared_tool",arguments=new{session="fictional-session",id=new string('a',32),share="fictional-share",server="codex_apps",tool="certivan_socle_et_pilotage.roadmap_create_document_version",arguments=new{document=new{pdfBase64=Convert.ToBase64String(new byte[4*1024*1024])}}}}});
+            Assert(Encoding.UTF8.GetByteCount(request)>4*1024*1024&&Encoding.UTF8.GetByteCount(request)<=ToolPayloadLimits.RequestFrameBytes,"Fixture did not exceed the legacy JSON reader limit");string sent=null;int sends=0;
+            using(var mux=new RelayMcpBootstrap.ResponseMux(line=>{sent=line;sends++;},null)){
+                var result=mux.ExchangeAsync(request);Assert(sent==request&&sends==1&&!result.IsCompleted,"The child multiplexer rejected or changed a valid large request before dispatch");
+                mux.Receive(Json.Write(new{jsonrpc="2.0",id=901,result=new{isError=false}}));Assert(result.Wait(5000)&&Convert.ToInt32(Json.Get(Read(result.Result),"id"))==901&&sends==1,"Large request response was lost or the request was replayed");
+                Invalid(()=>mux.ExchangeAsync(new string('a',ToolPayloadLimits.RequestFrameBytes+1)).GetAwaiter().GetResult());Assert(sends==1,"Oversized request reached the child transport");
+            }
+        });
+        check("MCP child response multiplexer matches out of order ids without replay",()=>{
+            var writes=new List<string>();var notifications=new List<string>();using(var mux=new RelayMcpBootstrap.ResponseMux(line=>writes.Add(line),line=>notifications.Add(line))){
+                var tasks=Enumerable.Range(1,16).Select(id=>mux.ExchangeAsync(Request("tools/call",id))).ToArray();Assert(writes.Count==16&&tasks.All(t=>!t.IsCompleted),"Multiplexer serialized native writes or fabricated replies");
+                mux.Receive("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}");
+                foreach(int id in Enumerable.Range(1,16).Reverse())mux.Receive(Json.Write(new{jsonrpc="2.0",id=id,result=new{receipt=id}}));
+                Assert(Task.WaitAll(tasks,5000)&&notifications.Count==1&&writes.Count==16,"Notification consumed a caller reply or exchange was replayed");
+                for(int i=0;i<tasks.Length;i++)Assert(Convert.ToInt32(Json.Get(Read(tasks[i].Result),"id"))==i+1,"A response reached another request");
+                var lost=mux.ExchangeAsync(Request("tools/call",17));mux.Fail();bool refused=false;try{lost.GetAwaiter().GetResult();}catch(IOException){refused=true;}Assert(refused&&writes.Count==17,"Broken response was not uncertain or caused a resend");
+            }
+        });
+        check("MCP bootstrap admits concurrent calls while preserving the busy child during rotation",()=>{
+            using(var f=new Fixture(root,"parallel-busy"))using(var entered=new CountdownEvent(4))using(var release=new ManualResetEventSlim()){
+                f.Initialize();var child=f.Children.Single();child.DuringCall=()=>{entered.Signal();if(!release.Wait(5000))throw new IOException("Fixture parallel call timeout");};
+                var calls=Enumerable.Range(2,4).Select(id=>Task.Factory.StartNew(()=>f.Session.Handle(Request("tools/call",id)),CancellationToken.None,TaskCreationOptions.LongRunning,TaskScheduler.Default)).ToArray();
+                try{Assert(entered.Wait(3000),"The bootstrap lifecycle gate serialized independent calls");f.Upgrade("0.29.0-beta.1");f.Session.Refresh();Assert(child.Disposed==0&&f.Children.Count==1,"An in-flight child was replaced");}
+                finally{release.Set();}
+                Assert(Task.WaitAll(calls,5000)&&calls.All(t=>Json.Get(Read(t.Result),"error")==null),"A concurrent accepted call lost its response");f.Session.Refresh();Assert(child.Disposed==1&&f.Children.Count==2&&f.Children.Sum(c=>c.Calls)==4,"Idle rotation replayed or interrupted concurrent work");
+            }
+        });
+        check("MCP bootstrap quarantines one lost response without interrupting another accepted call",()=>{
+            using(var f=new Fixture(root,"parallel-uncertain"))using(var entered=new ManualResetEventSlim())using(var release=new ManualResetEventSlim()){
+                f.Initialize();var child=f.Children.Single();int calls=0;child.LoseResponseId=3;child.DuringCall=()=>{if(Interlocked.Increment(ref calls)==1){entered.Set();if(!release.Wait(5000))throw new IOException("Fixture accepted call timeout");}};
+                var accepted=Task.Factory.StartNew(()=>f.Session.Handle(Request("tools/call",2)),CancellationToken.None,TaskCreationOptions.LongRunning,TaskScheduler.Default);
+                try{Assert(entered.Wait(2000),"First exchange did not enter");Assert(Failed(()=>f.Session.Handle(Request("tools/call",3))),"Lost reply looked confirmed");Assert(Failed(()=>f.Session.Handle(Request("tools/call",4)))&&child.Calls==2&&child.Disposed==0,"Quarantine repeated a call or interrupted its sibling");}
+                finally{release.Set();}
+                Assert(accepted.Wait(3000)&&Json.Get(Read(accepted.Result),"error")==null&&child.Calls==2,"An independently confirmed sibling was lost with the uncertain reply");
+            }
+        });
         check("MCP integration status preserves its inventory when a pinned process inspection is denied",()=>{
             foreach(bool unauthorized in new[]{false,true})foreach(int denied in new[]{11,12,13}){
                 var f=new ObservationFixture(root);string before=f.Fingerprint();var inspected=new List<int>();

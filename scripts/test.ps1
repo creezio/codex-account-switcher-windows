@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$ProtocolSmoke, [switch]$LiveReadOnly, [switch]$DesktopSmoke, [string]$DesktopAuthFile, [string]$TestDirectory,[switch]$HeadlessOnly,[switch]$StorageOnly,[switch]$ChatWatchOnly,[switch]$ToolContractOnly,[switch]$WebhookOnly,[switch]$McpBootstrapOnly,[switch]$EnrollmentOnly,[switch]$PluginsOnly,[switch]$UpdatesOnly,[switch]$LifecycleOnly,[switch]$InstallationOnly,[switch]$SkillsOnly,[switch]$ManagementOnly,[switch]$ConversationsOnly)
+param([switch]$ProtocolSmoke, [switch]$LiveReadOnly, [switch]$DesktopSmoke, [string]$DesktopAuthFile, [string]$TestDirectory,[switch]$HeadlessOnly,[switch]$StorageOnly,[switch]$ChatWatchOnly,[switch]$ToolContractOnly,[switch]$ToolConcurrencyOnly,[switch]$ToolResumeOnly,[switch]$WebhookOnly,[switch]$McpBootstrapOnly,[switch]$EnrollmentOnly,[switch]$PluginsOnly,[switch]$UpdatesOnly,[switch]$LifecycleOnly,[switch]$InstallationOnly,[switch]$SkillsOnly,[switch]$ManagementOnly,[switch]$ConversationsOnly,[switch]$WorkConversationsOnly)
 $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $testOutput = Join-Path $projectRoot 'work\test-bin'
@@ -17,6 +17,10 @@ $sources += Join-Path $projectRoot 'tests\CloudMutationJournalTests.cs'
 $sources += Join-Path $projectRoot 'tests\CloudEnvironmentUpdateTests.cs'
 $sources += Join-Path $projectRoot 'tests\CloudJobTests.cs'
 $sources += Join-Path $projectRoot 'tests\CloudCapacityTests.cs'
+$sources += Join-Path $projectRoot 'tests\WorkConversationTests.cs'
+$sources += Join-Path $projectRoot 'tests\WorkReadContextTests.cs'
+$sources += Join-Path $projectRoot 'tests\WorkNativeCatalogTests.cs'
+$sources += Join-Path $projectRoot 'tests\WorkAttachmentTests.cs'
 $sources += Join-Path $projectRoot 'tests\CloudMissionQueueTests.cs'
 $sources += Join-Path $projectRoot 'tests\CloudQueueApiTests.cs'
 $sources += Join-Path $projectRoot 'tests\CloudQueueRepositoryTests.cs'
@@ -32,6 +36,10 @@ $sources += Join-Path $projectRoot 'tests\HeadlessApprovalTests.cs'
 $sources += Join-Path $projectRoot 'tests\HeadlessSourceTests.cs'
 $sources += Join-Path $projectRoot 'tests\SitesArchiveTests.cs'
 $sources += Join-Path $projectRoot 'tests\ToolContractCompatibilityTests.cs'
+$sources += Join-Path $projectRoot 'tests\ToolConcurrencyTests.cs'
+$sources += Join-Path $projectRoot 'tests\ToolResumeTests.cs'
+$sources += Join-Path $projectRoot 'tests\ToolBrokerTests.cs'
+$sources += Join-Path $projectRoot 'tests\ToolPayloadTests.cs'
 $sources += Join-Path $projectRoot 'tests\GlobalToolAccessTests.cs'
 $sources += Join-Path $projectRoot 'tests\NativeFileUploadTests.cs'
 $sources += Join-Path $projectRoot 'tests\ChatWatchTests.cs'
@@ -59,6 +67,7 @@ $sources += Join-Path $projectRoot 'tests\PortalManagementHttpTests.cs'
 $sources += Join-Path $projectRoot 'tests\ConversationTransferTests.cs'
 $sources += Join-Path $projectRoot 'tests\PortalNativeHeadlessTests.cs'
 $sources += Join-Path $projectRoot 'tests\RelayMcpBootstrapTests.cs'
+$sources += Join-Path $projectRoot 'tests\PrivateDirectoryTests.cs'
 $sources += Join-Path $projectRoot 'tests\SwitcherUpdateTests.cs'
 $sources += Join-Path $projectRoot 'tests\SwitcherLifecycleTests.cs'
 $sources += Join-Path $projectRoot 'tests\SwitcherInstallationTests.cs'
@@ -69,9 +78,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed.' }
 if (-not $TestDirectory) { $TestDirectory = Join-Path $projectRoot 'work\test-sandbox' }
 $testArgs=@($TestDirectory);if($HeadlessOnly){$testArgs+='--headless'}
 if($ConversationsOnly){$testArgs+='--conversation-transfers'}
+if($WorkConversationsOnly){$testArgs+='--work-conversations'}
 if($StorageOnly){$testArgs+='--storage'}
 if($ChatWatchOnly){$testArgs+='--chat-watch'}
 if($ToolContractOnly){$testArgs+='--tool-contract'}
+if($ToolConcurrencyOnly){$testArgs+='--tool-concurrency'}
+if($ToolResumeOnly){$testArgs+='--tool-resume'}
 if($WebhookOnly){$testArgs+='--webhook'}
 if($McpBootstrapOnly){$testArgs+='--mcp-bootstrap'}
 if($EnrollmentOnly){$testArgs+='--enrollment'}

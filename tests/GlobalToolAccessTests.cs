@@ -12,14 +12,18 @@ internal static class GlobalToolAccessTests
     private static void Refused(Action action){try{action();}catch(InvalidOperationException){return;}throw new Exception("Expected refusal.");}
     private static TunnelTool Tool(string name,bool readOnly)
     {return new TunnelTool{Server="future-native-provider",Name=name,Group="Future connector",ConnectorId="unknown-provider",ReadOnly=readOnly,Annotations=new{readOnlyHint=readOnly,destructiveHint=!readOnly},Schema=Json.Read<object>("{\"type\":\"object\",\"properties\":{\"resource\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"resource\"],\"additionalProperties\":false}")};}
-    private sealed class Connection : IToolTunnelConnection
+    private sealed class Connection : IToolTunnelConnection,IToolTunnelRefreshConnection,IToolTunnelWaitRefreshConnection
     {
         internal readonly List<TunnelTool> Tools=new List<TunnelTool>{Tool("unseen_read",true),Tool("unseen_publish_or_delete",false)};
-        internal int Inventories,Calls;
+        internal int Inventories,Calls,Refreshes;
+        internal int Waits,LastWait;
         internal bool Offline;
-        internal Action OnInventory,OnInvoke;
+        internal Action OnInventory,OnInvoke,OnRefresh;
         internal Func<string,object,object> Result;
         public Task<TunnelTool[]> Inventory(CancellationToken token){Inventories++;if(Offline)throw new IOException("mock account unavailable");if(OnInventory!=null)OnInventory();return Task.FromResult(Tools.ToArray());}
+        public Task<TunnelTool[]> RefreshInventory(CancellationToken token){Refreshes++;if(OnRefresh!=null)OnRefresh();return Inventory(token);}
+        public object RefreshDiagnostics {get{return new{requestedWaitMs=LastWait,fixture=true};}}
+        public Task<TunnelTool[]> RefreshInventory(CancellationToken token,int waitMs,Action verifyBinding){Waits++;LastWait=waitMs;verifyBinding();Refreshes++;if(OnRefresh!=null)OnRefresh();verifyBinding();return Inventory(token);}
         public Task<object> Invoke(string server,string tool,object arguments,CancellationToken token){Calls++;if(OnInvoke!=null)OnInvoke();return Task.FromResult(Result==null?(object)new{structuredContent=new{resource=Json.Str(Json.Get(arguments,"resource")),saved=true}}:Result(tool,arguments));}
         public void Dispose(){}
     }
@@ -69,6 +73,38 @@ internal static class GlobalToolAccessTests
     }
     internal static void RunAll(Action<string,Action> check,string root)
     {
+        check("native inventory refresh is optional and preserves the authorized owner policy",delegate{
+            var f=new Fixture(root);var policy=f.Enable();string share=f.Share();var owner=f.Connections[f.Owners[1].Id];
+            f.Tunnel.DescribeAsync(f.Session(),share,"*","*",CancellationToken.None).GetAwaiter().GetResult();Assert(owner.Refreshes==0,"default discovery reloaded native state");
+            var result=f.Tunnel.DescribeAsync(f.Session(),share,"*","*",CancellationToken.None,true).GetAwaiter().GetResult();
+            Assert(owner.Refreshes==1&&owner.Inventories==2&&f.Calls==0&&ToolAccessPolicy.Read(f.Store).Revision==policy.Revision,"refresh changed policy, called a provider tool or repeated inventory");
+            Assert(f.Connections.Where(pair=>pair.Key!=f.Owners[1].Id).All(pair=>pair.Value.Refreshes==0&&pair.Value.Inventories==0),"refresh contacted another owner");
+            Assert(Json.Str(Json.Get(Json.Read<object>(Json.Write(result)),"instance"))==f.Owners[1].Id,"wrong owner inventory returned");
+            var schema=Json.Read<object>(Json.Write(RelayMcp.Tools().Single(tool=>Json.Str(Json.Get(Json.Read<object>(Json.Write(tool)),"name"))=="describe_shared_tool")));
+            Assert(Json.Str(Json.Get(Json.Get(Json.Get(Json.Get(schema,"inputSchema"),"properties"),"refreshNative"),"type"))=="boolean","refresh flag schema missing");
+            Assert(!RelayEngine.Rows(Json.Get(Json.Get(schema,"inputSchema"),"required")).Any(value=>Json.Str(value)=="refreshNative"),"refresh became mandatory");
+        });
+        check("native inventory refresh cannot elevate a selected share or bypass revoked global access",delegate{
+            var f=new Fixture(root);var selected=f.Explicit();Refused(()=>f.Tunnel.DescribeAsync(f.Session(),selected.Id,"*","*",CancellationToken.None,true).GetAwaiter().GetResult());Assert(f.Inventories==0&&f.Calls==0,"selected share refresh elevated access");
+            var policy=f.Enable();string share=f.Share();var owner=f.Connections[f.Owners[1].Id];owner.OnRefresh=()=>ToolAccessPolicy.Save(f.Store,false,policy.Revision);
+            Refused(()=>f.Tunnel.DescribeAsync(f.Session(),share,"*","*",CancellationToken.None,true).GetAwaiter().GetResult());Assert(owner.Refreshes==1&&f.Calls==0,"revocation allowed dispatch or another refresh");
+        });
+        check("bounded refresh wait is opt in requires refresh and preserves schema defaults",delegate{
+            var f=new Fixture(root);Refused(()=>f.Tunnel.DescribeAsync(f.Session(),"unused","*","*",CancellationToken.None,false,1).GetAwaiter().GetResult());Assert(f.Resolves==0&&f.Inventories==0,"wait without refresh resolved an owner");
+            Refused(()=>f.Tunnel.DescribeAsync(f.Session(),"unused","*","*",CancellationToken.None,true,60001).GetAwaiter().GetResult());
+            f.Enable();var share=f.Share();var owner=f.Connections[f.Owners[1].Id];
+            var result=Json.Read<object>(Json.Write(f.Tunnel.DescribeAsync(f.Session(),share,"*","*",CancellationToken.None,true,30000).GetAwaiter().GetResult()));
+            Assert(owner.Waits==1&&owner.LastWait==30000&&owner.Refreshes==1&&f.Calls==0&&Json.Get(result,"nativeRefresh")!=null,"wait was omitted or provider work ran");
+            var schema=Json.Read<object>(Json.Write(RelayMcp.Tools().Single(tool=>Json.Str(Json.Get(Json.Read<object>(Json.Write(tool)),"name"))=="describe_shared_tool")));
+            var property=Json.Get(Json.Get(Json.Get(schema,"inputSchema"),"properties"),"refreshWaitMs");Assert(Json.Str(Json.Get(property,"type"))=="integer"&&Json.Number(Json.Get(property,"maximum"))==60000,"wait schema bound missing");
+            Assert(!RelayEngine.Rows(Json.Get(Json.Get(schema,"inputSchema"),"required")).Any(v=>Json.Str(v)=="refreshWaitMs"),"wait became mandatory");
+        });
+        check("bounded refresh wait rechecks revocation and source identity before subsequent metadata",delegate{
+            var f=new Fixture(root);var policy=f.Enable();var share=f.Share();var owner=f.Connections[f.Owners[1].Id];owner.OnRefresh=()=>ToolAccessPolicy.Save(f.Store,false,policy.Revision);
+            Refused(()=>f.Tunnel.DescribeAsync(f.Session(),share,"*","*",CancellationToken.None,true,30000).GetAwaiter().GetResult());Assert(owner.Refreshes==1&&owner.Inventories==0&&f.Calls==0,"revoked global policy allowed a waited inventory");
+            f=new Fixture(root);f.Enable();share=f.Share();owner=f.Connections[f.Owners[1].Id];owner.OnRefresh=()=>f.SourceValid=false;
+            Refused(()=>f.Tunnel.DescribeAsync(f.Session(),share,"*","*",CancellationToken.None,true,30000).GetAwaiter().GetResult());Assert(owner.Inventories==0&&f.Calls==0,"source identity change allowed a waited inventory");
+        });
         check("application global mode ignores disabled shares recipients resources and selected read only tools",delegate{
             var f=new Fixture(root);var old=f.Explicit();f.Tunnel.Disable(old.Id);byte[] bytes=File.ReadAllBytes(Path.Combine(f.Store.Root,"tool-grants.dpapi"));var policy=f.Enable();
             Assert(f.Shares().Length==2&&f.Shares().All(r=>ToolTunnel.GlobalGrantId(Json.Str(Json.Get(r,"id")))),"custom restrictions still advertised");

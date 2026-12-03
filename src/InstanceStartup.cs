@@ -23,12 +23,14 @@ namespace Creezio.Switcher
     }
     internal static class InstanceStartup
     {
+        internal const string InterruptedMessage="Codex s’est arrêté sans fermeture confirmée par son hôte. Cliquez sur « Relancer l’instance » pour reprendre avec le même compte et les mêmes conversations.";
         internal static string StageLabel(string stage)
         {
             switch(stage){case "read-request":return "lecture de la demande";case "write-request":return "écriture de launch.json";case "prepare-profile":return "préparation du profil";case "acquire-instance":return "verrouillage de l’instance";case "recover-temporaries":return "récupération des temporaires d’instance";case "write-state":return "écriture de state.json";case "start-desktop":return "lancement de Codex";case "bootstrap":return "initialisation de Codex";case "windows-launcher":return "activation Windows";default:return "lancement de l’instance";}
         }
         internal static InstanceStartupResult Failure(string launch,string stage,Exception error,int? exit=null)
         {
+            if(error is InstanceBusyException)return new InstanceStartupResult{LaunchId=launch,Stage="acquire-instance",ErrorType="InstanceBusy",At=DateTime.UtcNow.ToString("o"),Message="Cette instance est déjà utilisée par son hôte ou par une opération en cours. Actualisez son état, puis utilisez « Redémarrer » pour relancer uniquement cette instance."};
             error=error.GetBaseException();int hr=error.HResult;
             var win32=error as Win32Exception;
             return FailureCode(launch,stage,error.GetType().Name,hr,win32!=null?(int?)win32.NativeErrorCode:null,exit);
@@ -43,6 +45,8 @@ namespace Creezio.Switcher
         }
         internal static InstanceStartupResult DesktopExit(string launch,int code)
         {return new InstanceStartupResult{LaunchId=launch,Stage="bootstrap",ErrorType="CodexEarlyExit",ExitCode=code,At=DateTime.UtcNow.ToString("o"),Message="Codex a quitté avant d’ouvrir sa fenêtre (code de sortie "+code+"). Les autres instances restent ouvertes."};}
+        internal static InstanceStartupResult UnexpectedExit(string launch,int code)
+        {return new InstanceStartupResult{LaunchId=launch,Stage="desktop-exit",ErrorType="CodexUnexpectedExit",ExitCode=code,At=DateTime.UtcNow.ToString("o"),Message="Codex s’est arrêté de manière inattendue (code de sortie "+code+"). Cliquez sur « Relancer l’instance ». Son compte et ses conversations sont conservés."};}
         internal static InstanceStartupResult Bootstrap(string launch)
         {return new InstanceStartupResult{LaunchId=launch,Stage="bootstrap",ErrorType="CodexBootstrapFailed",At=DateTime.UtcNow.ToString("o"),Message="Codex a signalé « Desktop bootstrap failed » pendant son initialisation. Les autres instances restent ouvertes."};}
         internal static InstanceStartupResult LauncherExit(int code)

@@ -27,9 +27,19 @@ namespace Creezio.Switcher
                 if(target().IsLocal)throw Authentication();
                 return new InstanceLease(InstancePaths.Folder(root,id));
             };
-            return ReadCore(Path.Combine(root,"headless-auth-"+Key(home)+".lock"),key,read,open,lease,()=>new HeadlessRpc(accounts.Settings.CodexExecutable,home,key){AllowAccountRefresh=true},forceRefresh,token);
+            return ReadCore(Path.Combine(root,"headless-auth-"+Key(home)+".lock"),key,read,open,lease,()=>new HeadlessRpc(accounts.Settings.CodexExecutable,home,key){AllowAccountRefresh=true},forceRefresh,token,()=>ToolsRefreshLease(home,token));
         }
-        internal static AuthIdentity ReadCore(string lockPath,string expectedKey,Func<AuthIdentity> read,Func<bool> guiOpen,Func<IDisposable> profileLease,Func<IHeadlessRpc> connect,bool forceRefresh,CancellationToken token)
+        private sealed class RefreshLease:IDisposable
+        {
+            internal IDisposable Admission,Engine;
+            public void Dispose(){try{if(Engine!=null)Engine.Dispose();}finally{if(Admission!=null)Admission.Dispose();}}
+        }
+        private static IDisposable ToolsRefreshLease(string home,CancellationToken token)
+        {
+            var lease=new RefreshLease{Admission=ToolTunnelBroker.DrainForAccountRefresh(home,token)};
+            try{lease.Engine=HeadlessProcessWire.AcquireProfileLease(home,token,true);return lease;}catch{lease.Dispose();throw;}
+        }
+        internal static AuthIdentity ReadCore(string lockPath,string expectedKey,Func<AuthIdentity> read,Func<bool> guiOpen,Func<IDisposable> profileLease,Func<IHeadlessRpc> connect,bool forceRefresh,CancellationToken token,Func<IDisposable> toolsRefreshLease=null)
         {
             token.ThrowIfCancellationRequested();var original=Verified(read,expectedKey);
             if(!forceRefresh&&Remaining(original)>120)return original;
@@ -42,7 +52,7 @@ namespace Creezio.Switcher
                 IDisposable lease;
                 try{lease=profileLease();}
                 catch{current=Verified(read,expectedKey);if(!forceRefresh&&Remaining(current)>0)return current;throw Authentication();}
-                using(lease){
+                using(lease)using(toolsRefreshLease==null?null:toolsRefreshLease()){
                     current=Verified(read,expectedKey);
                     if(guiOpen())return OpenProfile(read,expectedKey,current,forceRefresh);
                     try{

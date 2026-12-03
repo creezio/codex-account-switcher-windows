@@ -3,12 +3,20 @@
 Une application native pour gérer plusieurs instances Codex en parallèle,
 associer vos comptes à vos espaces, suivre leurs limites et transmettre des demandes entre comptes. Développée par **Creezio**.
 
-**Version 0.29.0-beta.7 — Actualisation des ressources sans perdre les changements d’accès, et conservation du dernier catalogue lors d’un échec.** Windows 10/11 x64, interface en
+**Version 0.29.0-beta.22 — Actualisation de l’inventaire MCP et diagnostic du relais.** Windows 10/11 x64, interface en
 français et livraison portable incluant le runtime .NET 10, sans droits administrateur.
+
+Dans **Instances**, un échec propose **Relancer l’instance** et **Actualiser l’état**.
+Le menu **⋯ → Redémarrer** reste disponible après la disparition du processus.
+Un arrêt inattendu est distingué d’une fermeture normale ; le code de sortie est
+conservé lorsqu’il est connu. Une activation Windows en double ne remplace plus
+le diagnostic de l’hôte actif. Le compte, le profil et les conversations sont
+réutilisés ; les autres instances restent ouvertes. Un état invérifiable continue
+de bloquer les actions sur les processus jusqu’à sa vérification.
 
 Depuis le Site, un administrateur autorisé peut choisir un compte enregistré ou connecter un nouveau compte avec le lien et le code officiels OpenAI. Le compte réellement connecté est affiché avant confirmation ; le Switcher prépare ensuite son instance, son relais et ses skills sans ouvrir de fenêtre Codex. Les identifiants restent sur le PC. L’administration utilise une clé serveur distincte des clés de messages et une liste locale d’administrateurs. Voir [la configuration et le parcours](docs/WEBHOOKS.md#administration-distante-des-comptes-et-instances).
 
-[Télécharger les versions Windows](https://github.com/creezio/codex-account-switcher-windows/releases)
+[Télécharger la bêta 22 pour Windows x64](https://github.com/creezio/codex-account-switcher-windows/releases/tag/v0.29.0-beta.22) · [Voir toutes les versions](https://github.com/creezio/codex-account-switcher-windows/releases)
 
 Dans **Compétences**, consultez les skills préinstallés et leur provenance,
 créez ou modifiez vos skills, importez un ZIP et déployez une copie vers une
@@ -341,6 +349,27 @@ Dans Codex, dites : **« Utilise les outils Pages de Principal pour mettre à jo
 cette page »**. Le skill `use-shared-tools` lit les partages autorisés, appelle
 directement les outils et récupère leur réponse dans le même chat. Le propriétaire
 ne reçoit aucun prompt et aucun deuxième modèle n’est lancé.
+
+Pour retrouver les discussions ChatGPT/Work d’une instance déjà ouverte, le
+relais expose la liste des projets, une recherche par titre, projet ou absence
+de projet, et le parcours paginé des archives natives. La lecture entre instances
+exige le réglage **Accès complet global** déjà activé. Les discussions actives
+restent limitées aux épinglés et aux 50 entrées récentes exposées par l’app ;
+les discussions actives anciennes peuvent manquer. La fin des archives peut
+confirmer leur inventaire, mais pas celui de toutes les discussions du compte.
+Le backing ChatGPT ne distingue pas les modes Chat et Work.
+
+La lecture renvoie le texte visible par pages et signale les messages tronqués.
+Elle ne certifie pas l’historique complet : le cache natif peut être partiel,
+et un message est limité à 20 000 caractères. Sur la première page, elle expose
+aussi les fichiers utilisateur que l’app native peut télécharger, dans la limite
+des dix plus récents. Les chemins temporaires validés permettent de lire ces
+fichiers avec les outils locaux autorisés ; le relais ne crée aucune copie.
+Les indicateurs précisent les fichiers disponibles et les limites de cette
+récupération, qui ne couvre pas tout le workspace Work. Aucun message ni tour
+de modèle n’est envoyé.
+[Contrat, contexte technique et limites](docs/TOOL-TUNNEL.md#lecture-des-discussions-chatgptwork)
+· [Changements de 0.29.0-beta.15](docs/RELEASE-0.29.0-beta.15.md).
 
 Codex reste ouvert. Le transport utilise l’app-server officiel avec le profil
 propriétaire et un contexte technique éphémère. Les résultats sont chiffrés,

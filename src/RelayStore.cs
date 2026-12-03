@@ -152,6 +152,19 @@ namespace Creezio.Switcher
             string path=Path.Combine(Root,name+".lock");SafeFiles.RejectLinks(path);
             return new FileStream(path,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
         }
+        // Waiting is scoped to the same durable operation id, never to an owner
+        // account. Independent tool calls can therefore execute simultaneously.
+        internal async System.Threading.Tasks.Task<FileStream> LeaseAsync(string name,System.Threading.CancellationToken token)
+        {
+            var until=DateTime.UtcNow.AddMinutes(2);
+            while(true){
+                token.ThrowIfCancellationRequested();
+                try{return Lease(name);}
+                catch(IOException error){if((error.HResult&0xffff)!=32&&(error.HResult&0xffff)!=33)throw;}
+                if(DateTime.UtcNow>=until)throw new TimeoutException("Cette opération est toujours en cours. Consultez son résultat avec le même identifiant ; aucun nouvel envoi n'a été effectué.");
+                await System.Threading.Tasks.Task.Delay(40,token).ConfigureAwait(false);
+            }
+        }
         private T Read<T>(string path) where T:new()
         {return ReadFile<T>(path,false,false);}
         internal static T ReadFile<T>(string path,bool registry,bool required,Func<string,Stream> open=null,Action<int> delay=null) where T:new()

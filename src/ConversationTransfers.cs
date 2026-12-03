@@ -129,7 +129,7 @@ namespace Creezio.Switcher
                 using(lease){
                     operation=Operation(operation.Id,true);if(operation.State=="completed")return;
                     try{
-                        using(var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(5))){
+                        using(var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(60))){
                             var verify=Verify(route,actor,session,operation);
                             using(ApplicationUpdates.AdmitPortalMutation(store)){
                                 verify();

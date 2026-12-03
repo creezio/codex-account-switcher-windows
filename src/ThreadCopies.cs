@@ -43,9 +43,9 @@ namespace Creezio.Switcher
             return Json.Str(Json.Get(payload,"type"))=="message"&&Json.Str(Json.Get(payload,"role"))=="developer"&&obj.Keys.All(k=>new[]{"type","role","id","content","internal_chat_message_metadata_passthrough"}.Contains(k))&&content.Length==1&&Json.Obj(content[0]).Keys.All(k=>k=="type"||k=="text")&&Json.Str(Json.Get(content[0],"type"))=="input_text"&&Json.Str(Json.Get(content[0],"text"))==NativeAbortText&&Canonical(Json.Get(payload,"internal_chat_message_metadata_passthrough"))=="{\"content_item_kinds\":[\"generic.turn_aborted\"]}";
         }
         internal static string TextDigest(string role,string text){using(var hash=SHA256.Create())return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(role+"\n"+text))).Replace("-","");}
-        internal const long MaxJournalBytes=512L*1024*1024;
-        internal const int MaxItemCharacters=32*1024*1024;
-        internal const int NativeLineBytes=16*1024*1024;
+        internal const long MaxJournalBytes=4L*1024*1024*1024;
+        internal const int MaxItemCharacters=256*1024*1024;
+        internal const int NativeLineBytes=256*1024*1024;
         internal static string WriteRollout(object value)
         {
 #if NETCOREAPP
@@ -80,7 +80,7 @@ namespace Creezio.Switcher
             var paths=(images??new string[0]).ToArray();var inline=(embedded??new string[0]).ToArray();if(paths.Length==0&&inline.Length==0)return TextDigest(role,text);
             var proof=new List<string>();foreach(string image in paths){
                 string path=Path.GetFullPath(NativePath(image));SafeFiles.RejectLinks(path);
-                if(!File.Exists(path))throw new InvalidOperationException("Une image locale jointe à ce thread est introuvable. Rétablissez le fichier avant de copier la conversation.");
+                if(!File.Exists(path)){proof.Add(path.ToUpperInvariant()+":missing-local-reference");continue;}
                 var info=new FileInfo(path);long length=info.Length;DateTime modified=info.LastWriteTimeUtc;
                 using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read))using(var sha=SHA256.Create())proof.Add(path.ToUpperInvariant()+":"+BitConverter.ToString(sha.ComputeHash(stream)));
                 info.Refresh();if(info.Length!=length||info.LastWriteTimeUtc!=modified)throw new InvalidOperationException("Une image jointe a changé pendant la préparation.");
@@ -135,7 +135,7 @@ namespace Creezio.Switcher
         {
             if(ignoreNativeResumeNotice&&copy!=null)throw new InvalidOperationException("Native notice normalization is verification-only.");
             path=NativePath(path);
-            var info=new FileInfo(path);if(info.Length>MaxJournalBytes)throw new InvalidOperationException("Ce journal dépasse la limite d’import de 512 Mio.");
+            var info=new FileInfo(path);if(info.Length>MaxJournalBytes)throw new InvalidOperationException("Ce journal dépasse la limite d’import de 4 Gio.");
             long length=info.Length;DateTime modified=info.LastWriteTimeUtc;var result=new RolloutSnapshot();var visible=new List<string>();
             var compatibility=copy==null?null:new LegacyHistoryCompatibility(path,token);
             using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
@@ -146,7 +146,7 @@ namespace Creezio.Switcher
                 Action<byte[],bool> append=(bytes,isModel)=>{sha.TransformBlock(bytes,0,bytes.Length,null,0);result.Items++;if(isModel){modelSha.TransformBlock(bytes,0,bytes.Length,null,0);result.ModelItems++;}};
                 while((line=reader.ReadLine())!=null){
                     token.ThrowIfCancellationRequested();if(line.Length==0)continue;
-                    if(line.Length>MaxItemCharacters)throw new InvalidOperationException("Un élément de cet historique dépasse la taille prise en charge (32 Mio).");
+                    if(line.Length>MaxItemCharacters)throw new InvalidOperationException("Un élément de cet historique dépasse la taille prise en charge (256 Mio).");
                     object entry;try{entry=ReadRollout(line);}catch{throw new InvalidOperationException("Le journal est incomplet ou son format n’est pas reconnu. Attendez la fin du travail puis réessayez.");}
                     string type=Json.Str(Json.Get(entry,"type"));var payload=Json.Get(entry,"payload");
                     if(pendingNotice!=null){string eventType=Json.Str(Json.Get(payload,"type"));if(type=="event_msg"&&eventType=="turn_aborted")noticeAborted=true;else if(type!="event_msg"||eventType!="thread_settings_applied")noticeSuffixValid=false;}
@@ -324,7 +324,7 @@ namespace Creezio.Switcher
                         // A fresh destination does not need an unrelated starter chat.
                         if(nativeDesktop){var state=a.Instances.Runtime.Probe(to);if(!state.Running||state.Phase=="unknown"||!DesktopRuntime.SameProcess(state.DesktopPid,state.DesktopStartTicks))throw new InvalidOperationException("Ouvrez « "+to.Name+" » dans le Switcher avant de copier la conversation.");}
                         string scratch=Path.Combine(store.Root,"thread-copies");var originalFile=new FileInfo(choice.Path);long originalLength=originalFile.Length;DateTime originalTime=originalFile.LastWriteTimeUtc;
-                        if(originalLength>RolloutSnapshot.MaxJournalBytes)throw new InvalidOperationException("Ce journal dépasse la limite d’import de 512 Mio.");
+                        if(originalLength>RolloutSnapshot.MaxJournalBytes)throw new InvalidOperationException("Ce journal dépasse la limite d’import de 4 Gio.");
                         // Check both destinations, which need not share a volume.
                         // Rendering is guarded again if the snapshot grows beyond
                         // this initial estimate; no new backend is used for sizing.

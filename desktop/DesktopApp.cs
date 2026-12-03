@@ -13,6 +13,7 @@ namespace Creezio.Switcher.Desktop
         [STAThread]
         public static int Main(string[] args)
         {
+            if(args.Length==3&&args[0]=="--mcp")return RelayMcp.Run(args[1],args[2]);
             if(args.Length==2&&args[0]=="--webhook-worker")return WebhookWorker.Run(args[1]);
             if(args.Length==2&&args[0]=="--conversation-schedule-worker")return PortalScheduleWorker.Run(args[1]);
             if(args.Length==2&&args[0]=="--chat-watch-worker")return ChatWatchWorker.Run(args[1]);

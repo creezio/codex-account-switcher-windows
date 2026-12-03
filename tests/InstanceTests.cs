@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,6 +15,25 @@ internal static class InstanceTests
 {
     private static void Assert(bool value,string message){if(!value)throw new Exception(message);}
     private static void Throws(Action action){try{action();}catch{return;}throw new Exception("Expected refusal");}
+    private sealed class ProcessQuery
+    {
+        internal readonly List<uint> Access=new List<uint>();
+        internal readonly List<IntPtr> Closed=new List<IntPtr>();
+        internal int OpenError=0,LimitedError=0,Waits=0;
+        internal long Started=100;
+        internal uint Status=258;
+        internal Exception StartError=null,WaitError=null;
+        internal long? InventoryStarted=100;
+        internal Exception InventoryError=new Win32Exception(5);
+        internal int Inventories=0;
+        private IntPtr Open(uint access,int pid)
+        {Access.Add(access);int error=access==0x1000?LimitedError:OpenError;if(error!=0)throw new Win32Exception(error);return new IntPtr(Access.Count);}
+        private long Start(IntPtr handle){if(StartError!=null)throw StartError;return Started;}
+        private uint Wait(IntPtr handle){Waits++;Assert(Closed.Count==0,"handle closed before liveness check");if(WaitError!=null)throw WaitError;return Status;}
+        private void Close(IntPtr handle){Assert(!Closed.Contains(handle),"handle closed twice");Closed.Add(handle);}
+        private long? Inventory(int pid){Inventories++;if(InventoryError!=null)throw InventoryError;return InventoryStarted;}
+        internal bool Match(int pid=42,long ticks=100){return ProcessIdentity.Matches(pid,ticks,Open,Start,Wait,Close,Inventory);}
+    }
     private sealed class FakeRuntime : IInstanceRuntime
     {
         public readonly HashSet<string> Open=new HashSet<string>();
@@ -56,6 +77,11 @@ internal static class InstanceTests
             var worker=new Thread(()=>{using(var lease=new InstanceLease(InstancePaths.Folder(f.Service.Vault.Root,f.One.Id))){entered.Set();release.WaitOne();}});worker.Start();entered.WaitOne();
             try{Throws(()=>f.Manager.Configure(f.One,f.Alice));Assert(!File.Exists(Path.Combine(f.Manager.Home(f.One),"auth.json")),"write through live lease");}finally{release.Set();worker.Join();entered.Dispose();release.Dispose();}
         });
+        check("abandoned instance lock is recovered after its owner crashes",delegate{
+            string folder=InstancePaths.Folder(fixture().Service.Vault.Root,Guid.NewGuid().ToString("N"));Mutex abandoned=null;
+            var owner=new Thread(()=>{abandoned=new Mutex(false,InstancePaths.LockName(folder));abandoned.WaitOne();});owner.Start();owner.Join();
+            try{using(var recovered=new InstanceLease(folder)){}Assert(!InstanceLease.Busy(folder),"abandoned lease blocks restart");}finally{abandoned.Dispose();}
+        });
         check("archiving preserves account and conversation files and blocks opening",delegate {var f=fixture();f.Manager.Configure(f.One,f.Alice);string history=Path.Combine(f.Manager.Home(f.One),"history.jsonl");File.WriteAllText(history,"preserve");f.Manager.Archive(f.One,true);Throws(()=>InstanceRules.RequireAvailable(f.Alice,f.One));Assert(File.ReadAllText(history)=="preserve"&&File.Exists(Path.Combine(f.Manager.Home(f.One),"auth.json")),"archive deleted data");f.Manager.Archive(f.One,false);Assert(!f.One.Archived,"restore failed");});
         check("running instances and built-in local session cannot be archived",delegate {var f=fixture();f.Runtime.Open.Add(f.One.Id);Throws(()=>f.Manager.Archive(f.One,true));Throws(()=>f.Manager.Archive(f.Service.Data.Instances[0],true));});
         check("revoking a live association is refused atomically",delegate {var f=fixture();f.Manager.Configure(f.One,f.Bob);f.Runtime.Open.Add(f.One.Id);Throws(()=>f.Manager.SetScope(f.Bob,false,new[]{f.Two.Id}));Assert(f.Bob.AllInstances,"partly revoked permissions");});
@@ -79,8 +105,54 @@ internal static class InstanceTests
             try{var f=fixture();var start=InstanceHost.BuildStart(new InstanceLaunch{Root=f.Service.Vault.Root,InstanceId=f.One.Id,DesktopExecutable="ChatGPT.exe"});Assert(!start.EnvironmentVariables.ContainsKey("CODEX_ACCESS_TOKEN")&&Environment.GetEnvironmentVariable("CODEX_ACCESS_TOKEN")=="fictional-parent","inherited authentication");Assert(start.EnvironmentVariables["CODEX_HOME"]==f.Manager.Home(f.One)&&start.EnvironmentVariables["CODEX_SQLITE_HOME"]==f.Manager.Home(f.One)&&start.Arguments.Contains(InstancePaths.UserData(f.Service.Vault.Root,f.One.Id)),"launch paths mismatch");}finally{Environment.SetEnvironmentVariable("CODEX_ACCESS_TOKEN",old);}
         });
         check("stale process identity cannot be mistaken for a live owned desktop",delegate {using(var p=Process.GetCurrentProcess()){Assert(DesktopRuntime.SameProcess(p.Id,p.StartTime.ToUniversalTime().Ticks),"live process not recognized");Assert(!DesktopRuntime.SameProcess(p.Id,p.StartTime.ToUniversalTime().Ticks-1),"reused PID trusted");}});
+        check("process identity uses limited query and synchronization rights on one handle",delegate{var q=new ProcessQuery();Assert(q.Match()&&q.Access.SequenceEqual(new uint[]{0x101000})&&q.Waits==1&&q.Closed.Count==1,"live identity or handle lifetime incorrect");});
+        check("reused PID is rejected before liveness inspection",delegate{var q=new ProcessQuery{Started=101,WaitError=new Win32Exception(5)};Assert(!q.Match()&&q.Waits==0&&q.Closed.Count==1,"reused process inspected or handle leaked");});
+        check("exited process is rejected even when its creation time matches",delegate{var q=new ProcessQuery{Status=0};Assert(!q.Match()&&q.Closed.Count==1,"exited identity trusted");});
+        check("native liveness rejects a process that exited with STILL_ACTIVE as its exit code",delegate{using(var p=Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),"cmd.exe"),"/d /c exit 259"){UseShellExecute=false,CreateNoWindow=true})){int pid=p.Id;long ticks=p.StartTime.ToUniversalTime().Ticks;p.WaitForExit();Assert(p.ExitCode==259&&!DesktopRuntime.SameProcess(pid,ticks),"exit code 259 mistaken for a live process");}});
+        check("protected reused PID cannot block any instance",delegate{var q=new ProcessQuery{OpenError=5,Started=101};Assert(!q.Match()&&q.Access.SequenceEqual(new uint[]{0x101000,0x1000})&&q.Waits==0&&q.Closed.Count==1,"protected recycled PID remained unknown");var s=new InstanceState{Phase="stopped"};DesktopRuntime.Reconcile(s,false,false,false);Assert(!s.Running&&s.Phase=="stopped","stopped instance blocked");DesktopRuntime.Reconcile(s,true,false,false);Assert(s.Running,"held lease allowed duplicate launch");});
+        check("protected matching identity remains uncertain",delegate{var q=new ProcessQuery{OpenError=5};bool denied=false;try{q.Match();}catch(Win32Exception e){denied=e.NativeErrorCode==5;}Assert(denied&&q.Waits==0&&q.Closed.Count==1,"inaccessible matching process was treated as stopped");});
+        check("unreadable protected identity remains uncertain",delegate{var q=new ProcessQuery{OpenError=5,LimitedError=5};Throws(()=>q.Match());Assert(q.Closed.Count==0,"invalid native handle closed");});
+        check("system inventory disproves a recycled PID when all process handles are denied",delegate{var q=new ProcessQuery{OpenError=5,LimitedError=5,InventoryError=null,InventoryStarted=101};Assert(!q.Match()&&q.Inventories==1&&q.Closed.Count==0,"protected recycled PID blocked by denied handles");q.InventoryStarted=null;Assert(!q.Match(),"absent protected PID treated as live");});
+        check("matching or unavailable system inventory never turns denied access into stopped",delegate{var q=new ProcessQuery{OpenError=5,LimitedError=5,InventoryError=null};Throws(()=>q.Match());q.InventoryError=new InvalidDataException();Throws(()=>q.Match());Assert(q.Inventories==2,"inventory failures or matching identity swallowed");});
+        check("native system inventory validates creation times against the current process",delegate{using(var p=Process.GetCurrentProcess())Assert(ProcessInventory.Started(p.Id)==p.StartTime.ToUniversalTime().Ticks,"native process inventory layout or timestamp mismatch");});
+        check("system inventory parser rejects unverified or malformed snapshots",delegate{
+            var buffer=Marshal.AllocHGlobal(256);
+            try{
+                Marshal.Copy(new byte[256],0,buffer,256);int pidOffset=IntPtr.Size==8?80:68;long ticks=DateTime.UtcNow.Ticks;long fileTime=new DateTime(ticks,DateTimeKind.Utc).ToFileTimeUtc();
+                Marshal.WriteInt32(buffer,0,128);Marshal.WriteInt64(buffer,32,fileTime);Marshal.WriteIntPtr(buffer,pidOffset,new IntPtr(123));
+                Marshal.WriteInt64(buffer,128+32,fileTime+100);Marshal.WriteIntPtr(buffer,128+pidOffset,new IntPtr(456));
+                Assert(ProcessInventory.Parse(buffer,256,456,123,ticks)==ticks+100&&ProcessInventory.Parse(buffer,256,789,123,ticks)==null,"valid snapshot parsed incorrectly");
+                Throws(()=>ProcessInventory.Parse(buffer,256,456,123,ticks+1));Throws(()=>ProcessInventory.Parse(buffer,256,456,999,ticks));Throws(()=>ProcessInventory.Parse(buffer,40,456,123,ticks));
+                Marshal.WriteInt32(buffer,0,257);Throws(()=>ProcessInventory.Parse(buffer,256,456,123,ticks));Marshal.WriteInt32(buffer,0,4);Throws(()=>ProcessInventory.Parse(buffer,256,456,123,ticks));
+            }finally{Marshal.FreeHGlobal(buffer);}
+        });
+        check("absent PID and disappearance during limited fallback are stopped",delegate{var absent=new ProcessQuery{OpenError=87};Assert(!absent.Match()&&absent.Access.Count==1,"absent PID not stopped");var gone=new ProcessQuery{OpenError=5,LimitedError=87};Assert(!gone.Match()&&gone.Closed.Count==0,"disappearing PID not stopped");});
+        check("native identity and liveness failures preserve uncertainty and release handles",delegate{var times=new ProcessQuery{StartError=new Win32Exception(5)};Throws(()=>times.Match());Assert(times.Closed.Count==1,"creation failure leaked handle");var wait=new ProcessQuery{WaitError=new Win32Exception(6)};Throws(()=>wait.Match());Assert(wait.Closed.Count==1,"wait failure leaked handle");var unexpected=new ProcessQuery{Status=128};Throws(()=>unexpected.Match());Assert(unexpected.Closed.Count==1,"unexpected wait status trusted");});
+        check("invalid saved identity skips native calls and unrelated open errors are not swallowed",delegate{var q=new ProcessQuery();Assert(!q.Match(0)&&!q.Match(42,0)&&q.Access.Count==0,"invalid identity reached native API");q.OpenError=6;Throws(()=>q.Match());Assert(q.Access.Count==1,"unexpected native error retried or swallowed");});
+        check("real instance probe clears a recycled identity but respects the active host lease",delegate{
+            var f=fixture();string folder=InstancePaths.Folder(f.Service.Vault.Root,f.One.Id);
+            using(var p=Process.GetCurrentProcess())SafeFiles.AtomicWrite(Path.Combine(folder,"state.json"),Encoding.UTF8.GetBytes(Json.Write(new InstanceState{DesktopPid=p.Id,DesktopStartTicks=p.StartTime.ToUniversalTime().Ticks-1,Phase="running",Running=true,WindowReady=true,AppToolsPipe="stale"})));
+            var runtime=new DesktopRuntime(f.Service.Vault.Root);var state=runtime.Probe(f.One);
+            Assert(!state.Running&&!state.WindowReady&&state.Phase=="crashed"&&state.AppToolsPipe==null,"stale identity blocked crash recovery");
+            using(var ready=new ManualResetEventSlim())using(var release=new ManualResetEventSlim()){
+                var owner=Task.Run(()=>{using(var lease=new InstanceLease(folder)){ready.Set();release.Wait();}});
+                try{Assert(ready.Wait(TimeSpan.FromSeconds(5)),"host lease was not acquired");state=runtime.Probe(f.One);Assert(state.Running&&!state.WindowReady,"active host lease allowed duplicate launch");}
+                finally{release.Set();owner.GetAwaiter().GetResult();}
+            }
+        });
         check("closed window on a legacy live host becomes background, not open or starting",delegate{var s=new InstanceState{Running=true,WindowReady=true,Phase="starting",DesktopStartTicks=DateTime.UtcNow.AddMinutes(-2).Ticks};DesktopRuntime.Reconcile(s,true,true,false);Assert(s.Running&&!s.WindowReady&&s.Phase=="background"&&s.Caption=="En arrière-plan","background state incorrect");});
         check("dead desktop clears stale readiness and private IPC endpoint",delegate{var s=new InstanceState{Running=true,WindowReady=true,Phase="running",AppToolsPipe="old"};DesktopRuntime.Reconcile(s,false,false,false);Assert(!s.Running&&!s.WindowReady&&s.Phase=="stopped"&&s.AppToolsPipe==null,"stale live state survived");});
+        check("host crash exposes a relaunchable state without rewriting profile or history",delegate{
+            var f=fixture();string folder=InstancePaths.Folder(f.Service.Vault.Root,f.One.Id),launch=Guid.NewGuid().ToString("N");
+            f.Manager.Configure(f.One,f.Alice);string history=Path.Combine(f.Manager.Home(f.One),"history.jsonl");File.WriteAllText(history,"preserve history");
+            var saved=new InstanceState{LaunchId=launch,HostPid=Int32.MaxValue,HostStartTicks=1,DesktopPid=Int32.MaxValue,DesktopStartTicks=1,Running=true,WindowReady=true,Phase="background",AppToolsPipe="stale"};
+            string path=Path.Combine(folder,"state.json");SafeFiles.AtomicWrite(path,Encoding.UTF8.GetBytes(Json.Write(saved)));byte[] before=File.ReadAllBytes(path);
+            var state=new DesktopRuntime(f.Service.Vault.Root).Probe(f.One);
+            Assert(!state.Running&&!state.WindowReady&&state.Phase=="crashed"&&state.Caption=="Arrêt inattendu"&&state.Message.Contains("Relancer l’instance")&&state.AppToolsPipe==null,"crash not recoverable");
+            Assert(File.ReadAllBytes(path).SequenceEqual(before)&&File.ReadAllText(history)=="preserve history"&&File.ReadAllText(Path.Combine(f.Manager.Home(f.One),"auth.json"))==a,"read-only crash inspection changed data");
+            saved.Phase="stopped";saved.Running=false;DesktopRuntime.Reconcile(saved,false,false,false);Assert(saved.Phase=="stopped","normal stop reported as crash");
+            saved.Phase="stopping";saved.Running=true;DesktopRuntime.Reconcile(saved,false,false,false);Assert(saved.Phase=="stopped","requested stop reported as crash");
+        });
         check("start stop and reopen are distinct lifecycle states",delegate{var s=new InstanceState{Phase="starting",DesktopStartTicks=DateTime.UtcNow.Ticks};DesktopRuntime.Reconcile(s,true,true,false);Assert(s.Phase=="starting","startup mistaken for background");DesktopRuntime.Reconcile(s,true,true,true);Assert(s.WindowReady&&s.Phase=="running","window not detected");DesktopRuntime.Reconcile(s,true,true,false);Assert(s.Phase=="background","closed window not detected");s.Phase="stopping";DesktopRuntime.Reconcile(s,true,true,true);Assert(s.Phase=="stopping","stop phase overwritten");});
         check("close confirmation cannot act on a replacement process or launch",delegate{var expected=new InstanceState{DesktopPid=4,DesktopStartTicks=8,LaunchId="old"};Throws(()=>DesktopWindows.RequireSameLaunch(expected,new InstanceState{DesktopPid=4,DesktopStartTicks=9,LaunchId="old"}));Throws(()=>DesktopWindows.RequireSameLaunch(expected,new InstanceState{DesktopPid=4,DesktopStartTicks=8,LaunchId="new"}));Throws(()=>DesktopWindows.RequireSameLaunch(expected,new InstanceState{DesktopPid=4,DesktopStartTicks=8,LaunchId="old",Phase="unknown"}));});
         check("targeted close preserves other live instances",delegate{var f=fixture();f.Runtime.Open.Add(f.One.Id);f.Runtime.Open.Add(f.Two.Id);DesktopWindows.CloseOrRestart(f.Service,f.One.Id,false,f.Runtime.Probe(f.One),CancellationToken.None).GetAwaiter().GetResult();Assert(!f.Runtime.Open.Contains(f.One.Id)&&f.Runtime.Open.Contains(f.Two.Id),"wrong instance stopped");});
@@ -189,6 +261,21 @@ internal static class StartupRecoveryTests
             var runtime=new DesktopRuntime(launch.Root);var instance=new DesktopInstance{Id=launch.InstanceId};var failed=runtime.Probe(instance);Assert(!failed.Running&&failed.Phase=="error"&&failed.Message.Contains("0x80070002"),"failure hidden when state never created");
             SafeFiles.AtomicWrite(Path.Combine(path,"state.json"),Encoding.UTF8.GetBytes(Json.Write(failed)));
             launch.LaunchId=Guid.NewGuid().ToString("N");SafeFiles.AtomicWrite(file,Encoding.UTF8.GetBytes(Json.Write(launch)));var fresh=runtime.Probe(instance);Assert(!fresh.Running&&fresh.Phase=="stopped"&&fresh.Message==null&&fresh.LaunchId!=launch.LaunchId,"stale failure blocks retry or request mistaken for a host status");
+        });
+        check("duplicate host activation cannot overwrite the owner's launch state or diagnostic",()=>{
+            string fake=Path.Combine(folder(),"ChatGPT.exe");File.WriteAllText(fake,"never execute");var launch=request(fake);
+            string path=InstancePaths.Folder(launch.Root,launch.InstanceId),file=Path.Combine(path,"launch.json");SafeFiles.AtomicWrite(file,Encoding.UTF8.GetBytes(Json.Write(launch)));
+            File.WriteAllText(Path.Combine(path,"state.json"),"preserve owner state");InstanceStartup.Save(path,InstanceStartup.Bootstrap(launch.LaunchId));byte[] diagnostic=File.ReadAllBytes(Path.Combine(path,"startup.json"));
+            using(var ready=new ManualResetEvent(false))using(var release=new ManualResetEvent(false)){
+                var owner=new Thread(()=>{using(var lease=new InstanceLease(path)){ready.Set();release.WaitOne();}});owner.Start();ready.WaitOne();
+                try{Assert(InstanceHost.Run(file)==1,"duplicate host unexpectedly started");Assert(File.ReadAllBytes(Path.Combine(path,"startup.json")).SequenceEqual(diagnostic)&&File.ReadAllText(Path.Combine(path,"state.json"))=="preserve owner state","duplicate activation overwrote active owner's records");}
+                finally{release.Set();owner.Join();}
+            }
+        });
+        check("post-start crash diagnostic keeps its exit code and survives read-only probing",()=>{
+            var launch=request(Path.Combine(root,"absent","ChatGPT.exe"));string path=InstancePaths.Folder(launch.Root,launch.InstanceId);SafeFiles.AtomicWrite(Path.Combine(path,"launch.json"),Encoding.UTF8.GetBytes(Json.Write(launch)));
+            InstanceStartup.Save(path,InstanceStartup.UnexpectedExit(launch.LaunchId,-1073741819));var state=new DesktopRuntime(launch.Root).Probe(new DesktopInstance{Id=launch.InstanceId});
+            Assert(!state.Running&&state.Phase=="crashed"&&state.Message.Contains("-1073741819")&&state.Caption=="Arrêt inattendu","post-start crash hidden as a closed instance");
         });
         check("timeout only says starting when the matching host is actually alive",()=>{
             string launch=Guid.NewGuid().ToString("N");Assert(InstanceStartup.Timeout(new InstanceState{LaunchId="old",Running=true,Phase="starting"},launch).StartsWith("Échec")&&InstanceStartup.Timeout(new InstanceState{LaunchId=launch,Running=false,Phase="stopped"},launch).StartsWith("Échec")&&InstanceStartup.Timeout(new InstanceState{LaunchId=launch,Running=true,Phase="starting"},launch).Contains("L’hôte répond"),"false startup timeout");

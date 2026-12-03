@@ -2,6 +2,7 @@
 param(
   [string]$OutputDirectory,
   [string]$RuntimeDirectory,
+  [string]$DotnetPath,
   [string]$RuntimeVersion='10.0.12',
   [switch]$ResumeIncomplete,
   [switch]$RefreshApplication
@@ -80,7 +81,7 @@ if(-not(Test-Path -LiteralPath $source -PathType Container)){throw 'Runtime port
 if((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Le runtime source ne doit pas être une jonction.'}
 $drive=Get-PSDrive -Name ([IO.Path]::GetPathRoot($target).Substring(0,1))
 if($drive.Free -lt 20GB){throw 'Au moins 20 Gio libres requis avant la compilation et le packaging.'}
-$dotnet=Join-Path $env:LOCALAPPDATA 'Creezio\tools\dotnet\dotnet.exe'
+$dotnet=if($DotnetPath){[IO.Path]::GetFullPath($DotnetPath)}else{Join-Path $env:LOCALAPPDATA 'Creezio\tools\dotnet\dotnet.exe'}
 if(-not(Test-Path -LiteralPath $dotnet)){throw 'SDK local existant requis ; aucun telechargement ni installation.'}
 $packages=Join-Path $env:USERPROFILE '.nuget\packages'
 $oldConfig=Get-Content -LiteralPath (Join-Path $source 'CodexAccountSwitcher.runtimeconfig.json') -Raw | ConvertFrom-Json
@@ -118,11 +119,11 @@ $targetsText=@'
 [IO.File]::WriteAllText($temporaryTargets,$targetsText,[Text.UTF8Encoding]::new($false))
 $project=Join-Path $repo 'desktop\Switcher.Desktop.csproj'
 # The source is the local package cache, never a network feed. Missing dependencies fail.
-& $dotnet restore $project -r win-x64 --source $packages -p:SelfContained=true ("-p:RuntimeFrameworkVersion="+$RuntimeVersion) -p:NuGetAudit=false
+& $dotnet restore $project -r win-x64 --source $packages -m:1 -nr:false -p:UseSharedCompilation=false -p:SelfContained=true ("-p:RuntimeFrameworkVersion="+$RuntimeVersion) -p:NuGetAudit=false
 if($LASTEXITCODE -ne 0){throw 'Restauration hors ligne impossible ; aucune installation effectuée.'}
 & (Join-Path $PSScriptRoot 'build.ps1') -OutputDirectory $target -RefreshApplication:$RefreshApplication | Out-Host
 # Publish app files first into a fresh directory. Runtime hardlinks do not exist yet.
-& $dotnet publish $project -c Release -r win-x64 --self-contained true --no-restore -o $target ("-p:RuntimeFrameworkVersion="+$RuntimeVersion) -p:CopyLocalLockFileAssemblies=false -p:SkipCopyUnchangedFiles=true ("-p:CustomAfterMicrosoftCommonTargets="+$temporaryTargets) ("-p:SwitcherRuntimeInventory="+$inventory)
+& $dotnet publish $project -c Release -r win-x64 --self-contained true --no-restore -o $target -m:1 -nr:false -p:UseSharedCompilation=false ("-p:RuntimeFrameworkVersion="+$RuntimeVersion) -p:CopyLocalLockFileAssemblies=false -p:SkipCopyUnchangedFiles=true ("-p:CustomAfterMicrosoftCommonTargets="+$temporaryTargets) ("-p:SwitcherRuntimeInventory="+$inventory)
 if($LASTEXITCODE -ne 0){throw 'Publication applicative échouée ; aucun lien partagé créé.'}
 foreach($required in @('CodexAccountSwitcher.exe','CodexAccountSwitcher.dll','CodexAccountSwitcher.deps.json','CodexAccountSwitcher.runtimeconfig.json','SwitcherLauncher.exe','SwitcherLauncher.exe.config','SwitcherCodexBridge.exe','SwitcherCodexBridge.exe.config')){
   if(-not(Test-Path -LiteralPath (Join-Path $target $required) -PathType Leaf)){throw "Publication applicative incomplète : $required"}
