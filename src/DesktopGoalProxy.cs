@@ -218,11 +218,28 @@ namespace Creezio.Switcher
             foreach(string key in start.EnvironmentVariables.Keys.Cast<string>().ToArray())if(key.StartsWith("CREEZIO_DESKTOP_BRIDGE_",StringComparison.OrdinalIgnoreCase))start.EnvironmentVariables.Remove(key);
             start.EnvironmentVariables["CODEX_CLI_PATH"]=executable;start.EnvironmentVariables["CODEX_HOME"]=home;start.EnvironmentVariables["CODEX_SQLITE_HOME"]=home;return start;
         }
+        private static Process StartAuxiliary(ProcessStartInfo start)
+        {
+#if NETCOREAPP
+            start.StandardInputEncoding=new UTF8Encoding(false);
+            return Process.Start(start);
+#else
+            var previous=Console.InputEncoding;
+            if(previous.GetPreamble().Length==0)return Process.Start(start);
+
+            // Framework flushes its input writer at Start. BOM-free UTF-16LE
+            // suppresses that preamble without changing the Windows console page.
+            Console.InputEncoding=new UnicodeEncoding(false,false);
+            try{return Process.Start(start);}
+            finally{Console.InputEncoding=previous;}
+#endif
+        }
+
         internal static int RunAuxiliary(string executable,string home,string[] args,Stream input,Stream output,Stream error)
         {
             // A hidden Windows child does not reliably inherit the desktop's
             // redirected handles. Pump opaque bytes on all three streams.
-            using(var process=Process.Start(StartInfo(executable,home,args,true))){
+            using(var process=StartAuxiliary(StartInfo(executable,home,args,true))){
                 var stdout=process.StandardOutput.BaseStream.CopyToAsync(output);
                 var stderr=process.StandardError.BaseStream.CopyToAsync(error);
                 var stdin=process.StandardInput.BaseStream;

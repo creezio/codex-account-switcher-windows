@@ -197,7 +197,7 @@ internal static class NativeStreamFixture {
             byte[] sent=Enumerable.Range(0,257).Select(i=>(byte)i).ToArray();
             using(var input=new MemoryStream(sent))using(var output=new MemoryStream())using(var error=new MemoryStream()){
                 int code=DesktopGoalProxy.RunAuxiliary(executable,sandbox,new[]{"--probe","C:\\space here\\","a\"b"},input,output,error);
-                Assert(code==37,"Auxiliary native exit code or stdin/argv was lost");
+                Assert(code==37,"Auxiliary native exit code or stdin/argv was lost. Fixture returned "+code+".");
                 Assert(output.ToArray().SequenceEqual(Enumerable.Range(0,131193).Select(i=>(byte)i)),"Auxiliary stdout was truncated or reencoded");
                 Assert(error.ToArray().SequenceEqual(Enumerable.Range(0,98321).Select(i=>(byte)(255-i))),"Auxiliary stderr was truncated or reencoded");
             }

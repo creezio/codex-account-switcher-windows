@@ -3,7 +3,7 @@
 Une application native pour gérer plusieurs instances Codex en parallèle,
 associer vos comptes à vos espaces, suivre leurs limites et transmettre des demandes entre comptes. Développée par **Creezio**.
 
-**Version 0.29.0-beta.24 — Préparation des historiques compatible avec l’import natif de Codex.** Windows 10/11 x64, interface en
+**Version 0.29.0-beta.25 — Compatibilité de l’import des historiques et des commandes Codex sous Windows.** Windows 10/11 x64, interface en
 français et livraison portable incluant le runtime .NET 10, sans droits administrateur.
 
 Dans **Instances**, un échec propose **Relancer l’instance** et **Actualiser l’état**.
@@ -16,7 +16,7 @@ de bloquer les actions sur les processus jusqu’à sa vérification.
 
 Depuis le Site, un administrateur autorisé peut choisir un compte enregistré ou connecter un nouveau compte avec le lien et le code officiels OpenAI. Le compte réellement connecté est affiché avant confirmation ; le Switcher prépare ensuite son instance, son relais et ses skills sans ouvrir de fenêtre Codex. Les identifiants restent sur le PC. L’administration utilise une clé serveur distincte des clés de messages et une liste locale d’administrateurs. Voir [la configuration et le parcours](docs/WEBHOOKS.md#administration-distante-des-comptes-et-instances).
 
-[Télécharger la bêta 24 pour Windows x64](https://github.com/creezio/codex-account-switcher-windows/releases/tag/v0.29.0-beta.24) · [Voir toutes les versions](https://github.com/creezio/codex-account-switcher-windows/releases)
+[Télécharger la bêta 25 pour Windows x64](https://github.com/creezio/codex-account-switcher-windows/releases/tag/v0.29.0-beta.25) · [Voir toutes les versions](https://github.com/creezio/codex-account-switcher-windows/releases)
 
 Dans **Compétences**, consultez les skills préinstallés et leur provenance,
 créez ou modifiez vos skills, importez un ZIP et déployez une copie vers une
